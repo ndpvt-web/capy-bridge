@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Capy Bridge - Instagram Dashboard</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    :root {
+      --bg: #0f0f1a;
+      --card: #1a1a2e;
+      --border: #2a2a4a;
+      --text: #e0e0e0;
+      --muted: #888;
+      --accent: #6C63FF;
+      --green: #4CAF50;
+      --yellow: #FFC107;
+      --red: #F44336;
+      --blue: #2196F3;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro', 'Segoe UI', sans-serif;
+      min-height: 100vh;
+    }
+
+    .header {
+      padding: 20px 30px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .header h1 {
+      font-size: 22px;
+      font-weight: 600;
+    }
+
+    .header .meta {
+      display: flex;
+      gap: 20px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .status-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+
+    .status-dot.green { background: var(--green); box-shadow: 0 0 6px var(--green); }
+    .status-dot.red { background: var(--red); box-shadow: 0 0 6px var(--red); }
+    .status-dot.yellow { background: var(--yellow); }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 16px;
+      padding: 20px 30px;
+    }
+
+    .stats-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 16px;
+      padding: 20px 30px 0;
+    }
+
+    .stat-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+    }
+
+    .stat-card .label {
+      font-size: 12px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    .stat-card .value {
+      font-size: 28px;
+      font-weight: 700;
+      margin-top: 4px;
+    }
+
+    .section-title {
+      padding: 20px 30px 8px;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    .account-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      transition: border-color 0.2s;
+    }
+
+    .account-card:hover { border-color: var(--accent); }
+
+    .account-card .top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+
+    .account-card .username {
+      font-size: 16px;
+      font-weight: 600;
+    }
+
+    .account-card .niche {
+      font-size: 11px;
+      background: var(--accent);
+      color: white;
+      padding: 2px 8px;
+      border-radius: 10px;
+    }
+
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 10px;
+      font-weight: 500;
+    }
+
+    .badge.active { background: rgba(76,175,80,0.2); color: var(--green); }
+    .badge.paused { background: rgba(255,193,7,0.2); color: var(--yellow); }
+    .badge.banned { background: rgba(244,67,54,0.2); color: var(--red); }
+
+    .account-card .stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin: 12px 0;
+    }
+
+    .account-card .stat {
+      text-align: center;
+    }
+
+    .account-card .stat .num {
+      font-size: 18px;
+      font-weight: 600;
+    }
+
+    .account-card .stat .lbl {
+      font-size: 10px;
+      color: var(--muted);
+      text-transform: uppercase;
+    }
+
+    .account-card .activity {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+
+    .activity-badge {
+      font-size: 11px;
+      padding: 3px 8px;
+      background: rgba(108,99,255,0.15);
+      border-radius: 6px;
+      color: var(--accent);
+    }
+
+    .pool-section, .queue-section {
+      padding: 0 30px 20px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--card);
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    th, td {
+      padding: 10px 14px;
+      text-align: left;
+      font-size: 13px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      background: rgba(108,99,255,0.1);
+      color: var(--accent);
+      font-weight: 600;
+      text-transform: uppercase;
+      font-size: 11px;
+      letter-spacing: 0.5px;
+    }
+
+    .refresh-bar {
+      padding: 10px 30px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .btn {
+      padding: 6px 14px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--card);
+      color: var(--text);
+      cursor: pointer;
+      font-size: 12px;
+    }
+
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { background: var(--accent); border-color: var(--accent); }
+
+    .empty {
+      text-align: center;
+      padding: 40px;
+      color: var(--muted);
+    }
+
+    @media (max-width: 768px) {
+      .stats-row { grid-template-columns: repeat(2, 1fr); }
+      .grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>Capy Bridge - Instagram Manager</h1>
+    <div class="meta">
+      <span><span id="serverDot" class="status-dot green"></span> Server</span>
+      <span><span id="poolDot" class="status-dot"></span> Pool: <span id="poolCount">-</span></span>
+      <span>Updated: <span id="lastUpdate">-</span></span>
+    </div>
+  </div>
+
+  <div class="stats-row">
+    <div class="stat-card">
+      <div class="label">Total Accounts</div>
+      <div class="value" id="totalAccounts">-</div>
+    </div>
+    <div class="stat-card">
+      <div class="label">Active Now</div>
+      <div class="value" id="activeAccounts" style="color:var(--green)">-</div>
+    </div>
+    <div class="stat-card">
+      <div class="label">Queue Pending</div>
+      <div class="value" id="queuePending" style="color:var(--yellow)">-</div>
+    </div>
+    <div class="stat-card">
+      <div class="label">Actions Today</div>
+      <div class="value" id="actionsToday" style="color:var(--accent)">-</div>
+    </div>
+  </div>
+
+  <div class="section-title">Accounts</div>
+  <div class="grid" id="accountsGrid">
+    <div class="empty">Loading...</div>
+  </div>
+
+  <div class="section-title">Browser Pool</div>
+  <div class="pool-section">
+    <table>
+      <thead>
+        <tr>
+          <th>Account</th>
+          <th>Status</th>
+          <th>Last Used</th>
+          <th>Idle</th>
+          <th>Proxy</th>
+        </tr>
+      </thead>
+      <tbody id="poolTable">
+        <tr><td colspan="5" class="empty">No active contexts</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="section-title">Schedules</div>
+  <div class="queue-section">
+    <table>
+      <thead>
+        <tr>
+          <th>Account</th>
+          <th>Action</th>
+          <th>Description</th>
+          <th>Last Run</th>
+          <th>Next Run</th>
+          <th>Runs</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody id="schedulesTable">
+        <tr><td colspan="7" class="empty">No schedules</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="refresh-bar">
+    <span>Auto-refresh every 10s</span>
+    <button class="btn" onclick="refresh()">Refresh Now</button>
+  </div>
+
+  <script>
+    const TOKEN = new URLSearchParams(window.location.search).get('token') || '';
+    const BASE = window.location.origin;
+
+    function headers() {
+      return { 'Authorization': `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
+    }
+
+    async function fetchData(endpoint) {
+      try {
+        const res = await fetch(`${BASE}${endpoint}`, { headers: headers() });
+        return await res.json();
+      } catch {
+        return null;
+      }
+    }
+
+    function formatTime(iso) {
+      if (!iso) return '-';
+      const d = new Date(iso);
+      return d.toLocaleTimeString();
+    }
+
+    function formatIdle(ms) {
+      if (!ms) return '-';
+      const s = Math.floor(ms / 1000);
+      if (s < 60) return `${s}s`;
+      return `${Math.floor(s / 60)}m ${s % 60}s`;
+    }
+
+    function formatNumber(n) {
+      if (!n && n !== 0) return '-';
+      if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+      if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
+      return n.toString();
+    }
+
+    async function refresh() {
+      const data = await fetchData('/instagram/overview');
+      if (!data) {
+        document.getElementById('serverDot').className = 'status-dot red';
+        return;
+      }
+
+      document.getElementById('serverDot').className = 'status-dot green';
+      document.getElementById('lastUpdate').textContent = new Date().toLocaleTimeString();
+
+      // Stats
+      document.getElementById('totalAccounts').textContent = data.accounts.total;
+      document.getElementById('activeAccounts').textContent = data.pool.activeContexts;
+      document.getElementById('queuePending').textContent = data.queue.totalQueued - data.queue.totalProcessed - data.queue.totalFailed;
+      document.getElementById('poolCount').textContent = `${data.pool.activeContexts}/${data.pool.maxConcurrent}`;
+      document.getElementById('poolDot').className = `status-dot ${data.pool.activeContexts > 0 ? 'green' : 'yellow'}`;
+
+      // Calculate total actions today
+      let totalActions = 0;
+      data.accounts.items.forEach(a => {
+        totalActions += (a.activity.likesToday || 0) + (a.activity.followsToday || 0) +
+                       (a.activity.commentsToday || 0) + (a.activity.postsToday || 0);
+      });
+      document.getElementById('actionsToday').textContent = totalActions;
+
+      // Accounts grid
+      const grid = document.getElementById('accountsGrid');
+      if (data.accounts.items.length === 0) {
+        grid.innerHTML = '<div class="empty">No accounts added yet. Use the API to add accounts.</div>';
+      } else {
+        grid.innerHTML = data.accounts.items.map(a => `
+          <div class="account-card">
+            <div class="top">
+              <span class="username">@${a.username}</span>
+              <span class="badge ${a.status}">${a.status}</span>
+            </div>
+            ${a.niche ? `<span class="niche">${a.niche}</span>` : ''}
+            <div class="stats">
+              <div class="stat">
+                <div class="num">${formatNumber(a.stats.followers)}</div>
+                <div class="lbl">Followers</div>
+              </div>
+              <div class="stat">
+                <div class="num">${formatNumber(a.stats.following)}</div>
+                <div class="lbl">Following</div>
+              </div>
+              <div class="stat">
+                <div class="num">${formatNumber(a.stats.posts)}</div>
+                <div class="lbl">Posts</div>
+              </div>
+            </div>
+            <div class="activity">
+              <span class="activity-badge">Likes: ${a.activity.likesToday || 0}</span>
+              <span class="activity-badge">Follows: ${a.activity.followsToday || 0}</span>
+              <span class="activity-badge">Comments: ${a.activity.commentsToday || 0}</span>
+              <span class="activity-badge">DMs: ${a.activity.dmsToday || 0}</span>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      // Pool table
+      const poolTbody = document.getElementById('poolTable');
+      if (data.pool.contexts.length === 0) {
+        poolTbody.innerHTML = '<tr><td colspan="5" class="empty">No active browser contexts</td></tr>';
+      } else {
+        poolTbody.innerHTML = data.pool.contexts.map(c => `
+          <tr>
+            <td>${c.accountId}</td>
+            <td><span class="status-dot green"></span> Active</td>
+            <td>${formatTime(c.lastUsed)}</td>
+            <td>${formatIdle(c.idleMs)}</td>
+            <td>${c.hasProxy ? 'Yes' : 'No'}</td>
+          </tr>
+        `).join('');
+      }
+
+      // Schedules table
+      const schedTbody = document.getElementById('schedulesTable');
+      if (data.schedules.items.length === 0) {
+        schedTbody.innerHTML = '<tr><td colspan="7" class="empty">No schedules configured</td></tr>';
+      } else {
+        schedTbody.innerHTML = data.schedules.items.map(s => `
+          <tr>
+            <td>${s.accountId}</td>
+            <td>${s.action}</td>
+            <td>${s.description}</td>
+            <td>${formatTime(s.lastRun)}</td>
+            <td>${formatTime(s.nextRun)}</td>
+            <td>${s.runCount}</td>
+            <td><span class="badge ${s.enabled ? 'active' : 'paused'}">${s.enabled ? 'Enabled' : 'Paused'}</span></td>
+          </tr>
+        `).join('');
+      }
+    }
+
+    // Initial load
+    refresh();
+
+    // Auto-refresh
+    setInterval(refresh, 10000);
+  </script>
+</body>
+</html>

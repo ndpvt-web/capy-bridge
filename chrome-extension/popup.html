@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      width: 300px;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #1a1a2e;
+      color: #e0e0e0;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid #333;
+    }
+    .header h1 {
+      font-size: 16px;
+      font-weight: 600;
+      color: #fff;
+    }
+    .status {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      margin-bottom: 12px;
+    }
+    .status.connected { background: #1b4332; }
+    .status.disconnected { background: #3d0000; }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+    }
+    .dot.green { background: #4CAF50; box-shadow: 0 0 6px #4CAF50; }
+    .dot.red { background: #F44336; box-shadow: 0 0 6px #F44336; }
+    .info {
+      font-size: 12px;
+      color: #999;
+      line-height: 1.5;
+    }
+    .info code {
+      background: #333;
+      padding: 2px 6px;
+      border-radius: 3px;
+      font-size: 11px;
+    }
+    button {
+      width: 100%;
+      margin-top: 12px;
+      padding: 8px;
+      border: none;
+      border-radius: 6px;
+      background: #4a4a8a;
+      color: #fff;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button:hover { background: #5a5a9a; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>Capy Bridge</h1>
+  </div>
+
+  <div id="status" class="status disconnected">
+    <div id="dot" class="dot red"></div>
+    <span id="statusText">Checking...</span>
+  </div>
+
+  <div class="info">
+    Bridge server: <code>ws://127.0.0.1:7888</code><br><br>
+    This extension lets HappyCapy control your Chrome browser
+    through the local Capy Bridge server.
+  </div>
+
+  <button id="reconnect">Reconnect</button>
+
+  <script src="popup.js"></script>
+</body>
+</html>

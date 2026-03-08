@@ -18,8 +18,12 @@ function authMiddleware(req, res, next) {
   }
 
   const provided = authHeader.slice(7);
-  // Timing-safe comparison
-  if (!crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(token))) {
+  // BUG-02 FIX: timingSafeEqual requires equal-length buffers.
+  // Check length first (length comparison is not timing-sensitive since
+  // an attacker already knows their own token length).
+  const providedBuf = Buffer.from(provided);
+  const tokenBuf = Buffer.from(token);
+  if (providedBuf.length !== tokenBuf.length || !crypto.timingSafeEqual(providedBuf, tokenBuf)) {
     return res.status(403).json({ error: 'Invalid token' });
   }
 
@@ -36,7 +40,10 @@ function authWebSocket(req) {
   if (!provided) return false;
 
   try {
-    return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(token));
+    const providedBuf = Buffer.from(provided);
+    const tokenBuf = Buffer.from(token);
+    if (providedBuf.length !== tokenBuf.length) return false;
+    return crypto.timingSafeEqual(providedBuf, tokenBuf);
   } catch {
     return false;
   }

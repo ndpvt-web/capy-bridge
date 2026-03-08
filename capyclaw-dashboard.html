@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CapyClaw Dashboard</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: #0a0a0a;
+      color: #e0e0e0;
+      min-height: 100vh;
+    }
+    .header {
+      background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+      padding: 20px 30px;
+      border-bottom: 1px solid #333;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .header h1 { font-size: 24px; font-weight: 700; }
+    .header h1 span { color: #e94560; }
+    .header .status {
+      display: flex;
+      gap: 20px;
+      align-items: center;
+    }
+    .status-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      display: inline-block; margin-right: 6px;
+    }
+    .status-dot.green { background: #00e676; box-shadow: 0 0 8px #00e676; }
+    .status-dot.red { background: #ff1744; box-shadow: 0 0 8px #ff1744; }
+    .status-dot.yellow { background: #ffc107; box-shadow: 0 0 8px #ffc107; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 20px;
+      padding: 20px 30px;
+    }
+    .card {
+      background: #1a1a2e;
+      border-radius: 12px;
+      padding: 20px;
+      border: 1px solid #2a2a4a;
+    }
+    .card h2 {
+      font-size: 16px;
+      color: #888;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      margin-bottom: 15px;
+    }
+    .card .big-number {
+      font-size: 48px;
+      font-weight: 700;
+      color: #fff;
+    }
+    .card .sub { color: #666; font-size: 13px; margin-top: 5px; }
+
+    .stat-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 8px 0;
+      border-bottom: 1px solid #222;
+    }
+    .stat-row:last-child { border-bottom: none; }
+    .stat-row .label { color: #888; }
+    .stat-row .value { font-weight: 600; }
+
+    .task-list { max-height: 400px; overflow-y: auto; }
+    .task-item {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      margin-bottom: 6px;
+      background: #111;
+    }
+    .task-item .action-badge {
+      padding: 3px 10px;
+      border-radius: 12px;
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+    .badge-post { background: #e94560; color: white; }
+    .badge-like { background: #f06292; color: white; }
+    .badge-follow { background: #4fc3f7; color: white; }
+    .badge-comment { background: #81c784; color: white; }
+    .badge-story_view { background: #ba68c8; color: white; }
+    .badge-browse_feed { background: #ffb74d; color: #333; }
+    .badge-analytics { background: #78909c; color: white; }
+    .badge-dm { background: #7986cb; color: white; }
+
+    .task-item .account { color: #aaa; font-size: 13px; }
+    .task-item .time { color: #666; font-size: 12px; margin-left: auto; }
+
+    .status-badge {
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .status-pending { background: #333; color: #aaa; }
+    .status-running { background: #1b5e20; color: #69f0ae; }
+    .status-completed { background: #0d47a1; color: #64b5f6; }
+    .status-failed { background: #b71c1c; color: #ef9a9a; }
+
+    .account-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+      gap: 10px;
+    }
+    .account-card {
+      background: #111;
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .account-card .username { font-weight: 600; font-size: 15px; }
+    .account-card .account-status {
+      font-size: 12px;
+      margin-top: 4px;
+    }
+    .account-active { color: #69f0ae; }
+    .account-paused { color: #ffc107; }
+    .account-banned { color: #ff1744; }
+    .account-challenged { color: #ff9100; }
+
+    .full-width {
+      grid-column: 1 / -1;
+    }
+
+    .actions-bar {
+      padding: 15px 30px;
+      background: #111;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      padding: 8px 16px;
+      border-radius: 8px;
+      border: 1px solid #333;
+      background: #1a1a2e;
+      color: #e0e0e0;
+      cursor: pointer;
+      font-size: 13px;
+      transition: all 0.2s;
+    }
+    .btn:hover { background: #2a2a4a; border-color: #555; }
+    .btn.primary { background: #e94560; border-color: #e94560; color: white; }
+    .btn.primary:hover { background: #c62848; }
+
+    .rate-bar {
+      height: 6px;
+      background: #222;
+      border-radius: 3px;
+      overflow: hidden;
+      margin-top: 4px;
+    }
+    .rate-fill {
+      height: 100%;
+      border-radius: 3px;
+      transition: width 0.3s;
+    }
+    .rate-safe { background: #69f0ae; }
+    .rate-warning { background: #ffc107; }
+    .rate-danger { background: #ff1744; }
+
+    #error-banner {
+      display: none;
+      background: #b71c1c;
+      color: white;
+      padding: 10px 30px;
+      font-size: 14px;
+    }
+
+    .refresh-indicator {
+      font-size: 12px;
+      color: #555;
+    }
+  </style>
+</head>
+<body>
+  <div id="error-banner"></div>
+
+  <div class="header">
+    <h1><span>Capy</span>Claw Dashboard</h1>
+    <div class="status">
+      <span class="refresh-indicator" id="refresh-time">Updating...</span>
+      <span><span class="status-dot" id="bridge-dot"></span>Bridge</span>
+      <span><span class="status-dot" id="chrome-dot"></span>Chrome</span>
+      <span><span class="status-dot" id="engine-dot"></span>Engine</span>
+    </div>
+  </div>
+
+  <div class="actions-bar">
+    <button class="btn primary" onclick="quickPost()">+ New Post</button>
+    <button class="btn" onclick="quickBrowse()">Browse Feed</button>
+    <button class="btn" onclick="refreshAll()">Refresh</button>
+    <span style="margin-left:auto; color:#555; font-size:13px;" id="uptime-display"></span>
+  </div>
+
+  <div class="grid">
+    <!-- Stats cards -->
+    <div class="card">
+      <h2>Task Queue</h2>
+      <div class="big-number" id="queue-count">-</div>
+      <div class="sub">tasks pending</div>
+    </div>
+    <div class="card">
+      <h2>Running</h2>
+      <div class="big-number" id="running-count">-</div>
+      <div class="sub">tasks executing</div>
+    </div>
+    <div class="card">
+      <h2>Completed Today</h2>
+      <div class="big-number" id="completed-count">-</div>
+      <div class="sub">tasks finished</div>
+    </div>
+    <div class="card">
+      <h2>Accounts</h2>
+      <div class="big-number" id="accounts-count">-</div>
+      <div class="sub" id="accounts-detail">loading...</div>
+    </div>
+
+    <!-- Task list -->
+    <div class="card full-width">
+      <h2>Recent Tasks</h2>
+      <div class="task-list" id="task-list">
+        <div style="color:#555; padding:20px; text-align:center;">Loading tasks...</div>
+      </div>
+    </div>
+
+    <!-- Accounts -->
+    <div class="card full-width">
+      <h2>Accounts</h2>
+      <div class="account-grid" id="accounts-grid">
+        <div style="color:#555; padding:20px; text-align:center;">Loading accounts...</div>
+      </div>
+    </div>
+
+    <!-- Rate limits -->
+    <div class="card full-width">
+      <h2>Rate Limits</h2>
+      <div id="rate-limits">
+        <div style="color:#555; padding:20px; text-align:center;">Select an account to view rate limits</div>
+      </div>
+    </div>
+
+    <!-- Schedules -->
+    <div class="card full-width">
+      <h2>Active Schedules</h2>
+      <div id="schedules-list">
+        <div style="color:#555; padding:20px; text-align:center;">Loading schedules...</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const TOKEN = new URLSearchParams(window.location.search).get('token') || '';
+    const BASE = window.location.origin;
+
+    const headers = {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${TOKEN}`,
+    };
+
+    async function api(path, opts = {}) {
+      try {
+        const resp = await fetch(BASE + path, { headers, ...opts });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return await resp.json();
+      } catch (err) {
+        console.error(`API ${path}:`, err);
+        return null;
+      }
+    }
+
+    function timeSince(dateStr) {
+      if (!dateStr) return '-';
+      const seconds = Math.floor((Date.now() - new Date(dateStr).getTime()) / 1000);
+      if (seconds < 60) return seconds + 's ago';
+      if (seconds < 3600) return Math.floor(seconds / 60) + 'm ago';
+      if (seconds < 86400) return Math.floor(seconds / 3600) + 'h ago';
+      return Math.floor(seconds / 86400) + 'd ago';
+    }
+
+    async function refreshHealth() {
+      const health = await api('/health');
+      if (health) {
+        document.getElementById('bridge-dot').className = 'status-dot green';
+        document.getElementById('chrome-dot').className = health.chromeExtension ? 'status-dot green' : 'status-dot red';
+
+        const hours = Math.floor(health.uptime / 3600);
+        const mins = Math.floor((health.uptime % 3600) / 60);
+        document.getElementById('uptime-display').textContent = `Uptime: ${hours}h ${mins}m`;
+      } else {
+        document.getElementById('bridge-dot').className = 'status-dot red';
+      }
+    }
+
+    async function refreshStats() {
+      const stats = await api('/claw/stats');
+      if (stats) {
+        document.getElementById('queue-count').textContent = stats.queue;
+        document.getElementById('running-count').textContent = stats.running;
+        document.getElementById('completed-count').textContent = stats.completed;
+        document.getElementById('engine-dot').className = 'status-dot green';
+      } else {
+        document.getElementById('engine-dot').className = 'status-dot red';
+      }
+    }
+
+    async function refreshTasks() {
+      const data = await api('/claw/tasks/list?limit=20');
+      const el = document.getElementById('task-list');
+      if (!data || !data.tasks || data.tasks.length === 0) {
+        el.innerHTML = '<div style="color:#555; padding:20px; text-align:center;">No tasks yet</div>';
+        return;
+      }
+
+      el.innerHTML = data.tasks.map(t => `
+        <div class="task-item">
+          <span class="action-badge badge-${t.action}">${t.action}</span>
+          <span class="account">@${t.accountId || 'unknown'}</span>
+          <span class="status-badge status-${t.status}">${t.status}</span>
+          <span class="time">${timeSince(t.createdAt)}</span>
+        </div>
+      `).join('');
+    }
+
+    async function refreshAccounts() {
+      const data = await api('/claw/accounts/list');
+      const el = document.getElementById('accounts-grid');
+      const countEl = document.getElementById('accounts-count');
+      const detailEl = document.getElementById('accounts-detail');
+
+      if (!data || !data.accounts || data.accounts.length === 0) {
+        el.innerHTML = '<div style="color:#555; padding:20px; text-align:center;">No accounts added yet</div>';
+        countEl.textContent = '0';
+        detailEl.textContent = 'no accounts';
+        return;
+      }
+
+      countEl.textContent = data.accounts.length;
+
+      const active = data.accounts.filter(a => a.status === 'active').length;
+      const paused = data.accounts.filter(a => a.status === 'paused').length;
+      const banned = data.accounts.filter(a => a.status === 'banned' || a.status === 'needs_verification').length;
+      detailEl.textContent = `${active} active, ${paused} paused, ${banned} issues`;
+
+      el.innerHTML = data.accounts.map(a => {
+        const statusClass = {
+          active: 'account-active',
+          paused: 'account-paused',
+          banned: 'account-banned',
+          needs_verification: 'account-challenged',
+        }[a.status] || '';
+
+        return `
+          <div class="account-card">
+            <div class="username">@${a.username}</div>
+            <div class="account-status ${statusClass}">${a.status}</div>
+            <div style="color:#555; font-size:12px; margin-top:6px;">
+              ${a.niche || 'No niche'} | Last: ${timeSince(a.activity?.lastAction)}
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function refreshSchedules() {
+      const data = await api('/claw/schedules/list');
+      const el = document.getElementById('schedules-list');
+
+      if (!data || !data.schedules || data.schedules.length === 0) {
+        el.innerHTML = '<div style="color:#555; padding:20px; text-align:center;">No schedules set up</div>';
+        return;
+      }
+
+      el.innerHTML = data.schedules.map(s => `
+        <div class="stat-row">
+          <span class="label">
+            <span class="action-badge badge-${s.action}">${s.action}</span>
+            @${s.accountId}
+          </span>
+          <span class="value">
+            ${s.enabled ? 'Active' : 'Paused'}
+            | Next: ${s.nextRun ? new Date(s.nextRun).toLocaleTimeString() : 'N/A'}
+          </span>
+        </div>
+      `).join('');
+    }
+
+    async function refreshAll() {
+      await Promise.all([
+        refreshHealth(),
+        refreshStats(),
+        refreshTasks(),
+        refreshAccounts(),
+        refreshSchedules(),
+      ]);
+      document.getElementById('refresh-time').textContent = 'Updated ' + new Date().toLocaleTimeString();
+    }
+
+    function quickPost() {
+      const account = prompt('Account ID (username):');
+      if (!account) return;
+      const caption = prompt('Caption (or leave empty):');
+
+      api('/claw/quick/post', {
+        method: 'POST',
+        body: JSON.stringify({ accountId: account, caption }),
+      }).then(res => {
+        if (res) alert('Post task queued: ' + res.taskId);
+        refreshAll();
+      });
+    }
+
+    function quickBrowse() {
+      const account = prompt('Account ID (username):');
+      if (!account) return;
+
+      api('/claw/quick/browse', {
+        method: 'POST',
+        body: JSON.stringify({ accountId: account, duration: 60 }),
+      }).then(res => {
+        if (res) alert('Browse task queued: ' + res.taskId);
+        refreshAll();
+      });
+    }
+
+    // Initial load and auto-refresh
+    refreshAll();
+    setInterval(refreshAll, 10000); // refresh every 10 seconds
+  </script>
+</body>
+</html>

@@ -10,6 +10,7 @@ const pool = require('../browser-pool');
 const actionQueue = require('../action-queue');
 const scheduler = require('./scheduler');
 const actions = require('./actions');
+const chromeActions = require('./chrome-actions');
 
 function mountInstagramRoutes(app) {
   const router = express.Router();
@@ -271,6 +272,90 @@ function mountInstagramRoutes(app) {
           items: schedules,
         },
       });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // ================================
+  // CHROME-BASED ACTIONS (Real Browser)
+  // Uses your actual Chrome instead of headless Playwright.
+  // No bot detection, real fingerprints, real sessions.
+  // ================================
+  router.post('/chrome/login', async (req, res) => {
+    try {
+      const { username, password } = req.body;
+      if (!username || !password) {
+        return res.status(400).json({ error: 'username and password required' });
+      }
+      const result = await chromeActions.login(username, password);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/chrome/post', async (req, res) => {
+    try {
+      const { tabId, imagePath, caption } = req.body;
+      if (!tabId || !imagePath) {
+        return res.status(400).json({ error: 'tabId and imagePath required' });
+      }
+      const result = await chromeActions.createPost(tabId, imagePath, caption);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/chrome/like', async (req, res) => {
+    try {
+      const { tabId, postUrl } = req.body;
+      if (!tabId) return res.status(400).json({ error: 'tabId required' });
+      const result = await chromeActions.likePost(tabId, postUrl);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/chrome/follow', async (req, res) => {
+    try {
+      const { tabId, profileUrl } = req.body;
+      if (!tabId) return res.status(400).json({ error: 'tabId required' });
+      const result = await chromeActions.followUser(tabId, profileUrl);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/chrome/comment', async (req, res) => {
+    try {
+      const { tabId, postUrl, comment } = req.body;
+      if (!tabId || !comment) return res.status(400).json({ error: 'tabId and comment required' });
+      const result = await chromeActions.commentOnPost(tabId, postUrl, comment);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/chrome/screenshot', async (req, res) => {
+    try {
+      const result = await chromeActions.screenshot();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/chrome/page-info', async (req, res) => {
+    try {
+      const { tabId } = req.body;
+      if (!tabId) return res.status(400).json({ error: 'tabId required' });
+      const result = await chromeActions.getPageInfo(tabId);
+      res.json(result);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }

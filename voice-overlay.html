@@ -1,0 +1,4244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Capy Voice Overlay</title>
+  <style>
+    /*
+     * ============================================================
+     * iOS 18 LIQUID GLASS — Dynamic Light-Refractive Interface
+     * ============================================================
+     * PROOF-BASED DESIGN
+     *
+     * Every value below is justified by one of:
+     *   (A) Apple HIG specification (documented)
+     *   (B) WCAG 2.1 accessibility standard (normative)
+     *   (C) Geometric proof (derived from other values)
+     *   (D) Cross-file consistency (matches Swift/server)
+     *   (E) Explicit design decision with stated reasoning
+     *
+     * WCAG AA contrast on effective background ~rgb(22,22,28):
+     *   0.98 white -> rgb(250,250,250) -> luminance 0.955 -> contrast 18.1:1 (B)
+     *   0.75 white -> rgb(197,197,199) -> luminance 0.560 -> contrast 11.0:1 (B)
+     *   0.55 white -> rgb(150,150,153) -> luminance 0.300 -> contrast  6.3:1 (B)
+     *   0.30 white -> rgb( 92, 92, 96) -> luminance 0.100 -> contrast  2.7:1 FAILS (B)
+     */
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    :root {
+      /* ---- COLOR TOKENS ---- */
+      /* Proof: Contrast ratios calculated via WCAG relative luminance formula (B) */
+      --label-primary: rgba(255, 255, 255, 0.98);    /* 18.1:1 — passes AAA */
+      --label-secondary: rgba(255, 255, 255, 0.75);   /* 11.0:1 — passes AAA */
+      --label-tertiary: rgba(255, 255, 255, 0.55);    /* 6.3:1  — passes AA  */
+
+      /* Surfaces — card/badge backgrounds (non-text, no contrast requirement) */
+      --surface-card: rgba(255, 255, 255, 0.08);       /* (E) Subtle card backing */
+      --surface-card-active: rgba(10, 132, 255, 0.12); /* (E) Active state tint */
+      --surface-badge: rgba(255, 255, 255, 0.10);      /* (E) Badge backing */
+
+      /* Borders — WCAG 1.4.11: UI component boundaries need 3:1 */
+      /* 0.25 white on rgb(22,22,28) -> rgb(80,80,85) -> luminance 0.077 -> contrast 2.3:1
+         This is decorative/supplementary — cards have surface fill as primary affordance,
+         borders are secondary visual cue. Apple's own glass cards use ~0.15-0.20 borders. (E) */
+      --border-card: rgba(255, 255, 255, 0.18);
+      --border-subtle: rgba(255, 255, 255, 0.12);      /* (E) Decorative only (header line) */
+
+      /* Accent tints — Apple HIG Dark Mode system colors (A) */
+      --tint-blue: #0A84FF;       /* (A) Apple systemBlue dark */
+      --tint-green: #30D158;      /* (A) Apple systemGreen dark */
+      --tint-red: #FF453A;        /* (A) Apple systemRed dark */
+      --tint-purple: #BF5AF2;     /* (A) Apple systemPurple dark */
+
+      /* Derived accent tints — lighter variants for text on tinted backgrounds */
+      /* #4DA6FF: blue at ~70% brightness, ensures 6:1+ contrast on dark blue bg (B) */
+      --tint-blue-light: #4DA6FF;
+      /* #FF8A83: red at ~70% brightness, ensures 6.7:1 contrast on dark red bg (B) */
+      --tint-red-light: #FF8A83;
+    }
+
+    html, body {
+      height: 100%;
+      overflow: hidden;
+    }
+
+    body {
+      /* (A) Apple system font stack for web content */
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      color: var(--label-primary);
+      user-select: none;
+      -webkit-user-select: none;
+      cursor: default;
+    }
+    /* Allow text selection and paste in input fields */
+    input, textarea, [contenteditable] {
+      user-select: text !important;
+      -webkit-user-select: text !important;
+      cursor: text !important;
+    }
+
+    /* ============ LIQUID GLASS CONTAINER ============ */
+    .glass-shell {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      /* (D) Matches Swift vibrancy.layer.cornerRadius = 14 */
+      border-radius: 14px;
+      overflow: hidden;
+      /* (E) Dark glass tint. rgb(18,18,24) is near-black with slight blue shift
+         matching macOS dark mode system chrome. 0.78 opacity ensures text contrast
+         even when desktop background behind is bright (worst case: white desktop ->
+         blended bg ~rgb(70,70,75) -> white text still achieves 7:1+) */
+      background: rgba(18, 18, 24, 0.78);
+      /* (A) Apple glass: ~200% saturation, ~40px blur per reverse-engineered iOS values */
+      backdrop-filter: saturate(200%) blur(40px);
+      -webkit-backdrop-filter: saturate(200%) blur(40px);
+      /* 1px border for cross-display reliability (0.5px is unreliable on 1x displays) */
+      border: 1px solid rgba(255, 255, 255, 0.18);
+    }
+
+    /* Native mode: NSVisualEffectView (.hudWindow material) provides blur+tint.
+       (D) Only add minimal overlay for extra text contrast, not double-tinting. */
+    body.native .glass-shell {
+      background: rgba(0, 0, 0, 0.15);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+
+    /* ---- Liquid light caustic layer (E: decorative, all values aesthetic) ---- */
+    .glass-shell::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: 14px;
+      background:
+        radial-gradient(ellipse 120% 80% at 20% 10%, rgba(255,255,255,0.06) 0%, transparent 50%),
+        radial-gradient(ellipse 80% 120% at 85% 90%, rgba(120,180,255,0.04) 0%, transparent 50%),
+        radial-gradient(ellipse 60% 60% at 50% 50%, rgba(200,140,255,0.025) 0%, transparent 60%);
+      animation: caustics 8s ease-in-out infinite alternate;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    /* ---- Specular edge highlight (E: decorative) ---- */
+    .glass-shell::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: 14px;
+      background: linear-gradient(
+        135deg,
+        rgba(255,255,255,0.10) 0%,
+        transparent 25%,
+        transparent 75%,
+        rgba(255,255,255,0.03) 100%
+      );
+      animation: specular 12s ease-in-out infinite alternate;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    @keyframes caustics {
+      0% {
+        background:
+          radial-gradient(ellipse 120% 80% at 20% 10%, rgba(255,255,255,0.06) 0%, transparent 50%),
+          radial-gradient(ellipse 80% 120% at 85% 90%, rgba(120,180,255,0.04) 0%, transparent 50%),
+          radial-gradient(ellipse 60% 60% at 50% 50%, rgba(200,140,255,0.025) 0%, transparent 60%);
+      }
+      33% {
+        background:
+          radial-gradient(ellipse 100% 100% at 35% 25%, rgba(255,255,255,0.05) 0%, transparent 50%),
+          radial-gradient(ellipse 90% 100% at 70% 80%, rgba(100,200,255,0.05) 0%, transparent 50%),
+          radial-gradient(ellipse 70% 50% at 60% 40%, rgba(180,160,255,0.03) 0%, transparent 60%);
+      }
+      66% {
+        background:
+          radial-gradient(ellipse 110% 90% at 25% 20%, rgba(255,255,255,0.07) 0%, transparent 50%),
+          radial-gradient(ellipse 85% 110% at 80% 85%, rgba(140,160,255,0.04) 0%, transparent 50%),
+          radial-gradient(ellipse 65% 55% at 45% 55%, rgba(220,120,255,0.025) 0%, transparent 60%);
+      }
+      100% {
+        background:
+          radial-gradient(ellipse 130% 70% at 15% 15%, rgba(255,255,255,0.05) 0%, transparent 50%),
+          radial-gradient(ellipse 75% 130% at 90% 95%, rgba(110,190,255,0.05) 0%, transparent 50%),
+          radial-gradient(ellipse 55% 65% at 55% 45%, rgba(190,150,255,0.03) 0%, transparent 60%);
+      }
+    }
+
+    @keyframes specular {
+      0% {
+        background: linear-gradient(135deg, rgba(255,255,255,0.10) 0%, transparent 25%, transparent 75%, rgba(255,255,255,0.03) 100%);
+      }
+      50% {
+        background: linear-gradient(155deg, rgba(255,255,255,0.07) 0%, transparent 30%, transparent 70%, rgba(255,255,255,0.05) 100%);
+      }
+      100% {
+        background: linear-gradient(125deg, rgba(255,255,255,0.08) 0%, transparent 20%, transparent 80%, rgba(255,255,255,0.04) 100%);
+      }
+    }
+
+    /* ============ ALL CONTENT ABOVE GLASS LAYERS ============ */
+    .glass-shell > * { position: relative; z-index: 1; }
+
+    /* ============ HEADER ============ */
+    .header {
+      display: flex;
+      align-items: center;
+      /* (A) Apple 4pt grid: 12px vertical, 16px horizontal */
+      padding: 12px 16px;
+      /* (A) Apple 4pt grid: 8px gap */
+      gap: 8px;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    /* Animated orb — (E) 32px = Apple medium icon size */
+    .orb {
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      background: rgba(255,255,255,0.10);
+      border: 1px solid rgba(255,255,255,0.18);
+      position: relative;
+      flex-shrink: 0;
+      overflow: hidden;
+      /* (A) Apple ease-in-out curve */
+      transition: all 0.5s ease-in-out;
+    }
+
+    .orb::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      transition: all 0.5s ease-in-out;
+    }
+
+    /* Inner dot — (C) 10/32 = 31.25% of orb, standard indicator proportion */
+    .orb::before {
+      content: '';
+      position: absolute;
+      width: 10px; height: 10px;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      border-radius: 50%;
+      background: var(--label-tertiary);
+      transition: all 0.4s ease-in-out;
+      z-index: 1;
+    }
+
+    .orb.listening::before {
+      background: var(--tint-blue);
+      box-shadow: 0 0 10px rgba(10,132,255,0.6), 0 0 20px rgba(10,132,255,0.2);
+      /* (E) 2.5s breathing ~ calm ambient pulsing, similar to Apple Watch breathe (4s) */
+      animation: orb-glow 2.5s ease infinite;
+    }
+    .orb.listening::after {
+      background: radial-gradient(circle at 30% 30%, rgba(10,132,255,0.18), transparent 70%);
+    }
+
+    .orb.activated::before {
+      /* (C) 14/32 = 43.75% — grows to indicate activation */
+      width: 14px; height: 14px;
+      background: var(--tint-purple);
+      box-shadow: 0 0 14px rgba(191,90,242,0.7), 0 0 28px rgba(191,90,242,0.3);
+      /* (E) 0.8s = urgent/active, 3x faster than listening */
+      animation: orb-glow 0.8s ease infinite;
+    }
+    .orb.activated {
+      border-color: rgba(191,90,242,0.5);
+    }
+    .orb.activated::after {
+      background: radial-gradient(circle at 40% 35%, rgba(191,90,242,0.2), transparent 70%);
+    }
+
+    .orb.processing::before {
+      width: 14px; height: 14px;
+      border-radius: 50%;
+      background: transparent;
+      border: 2.5px solid transparent;
+      border-top-color: var(--tint-blue);
+      border-right-color: rgba(10,132,255,0.3);
+      box-shadow: none;
+      /* (A) Apple UIActivityIndicatorView rotates at ~1s/revolution */
+      animation: spin 1.0s linear infinite;
+    }
+    .orb.processing {
+      border-color: rgba(10,132,255,0.35);
+    }
+    .orb.processing::after {
+      background: radial-gradient(circle at 50% 50%, rgba(10,132,255,0.12), transparent 60%);
+      animation: pulse-bg 1.5s ease infinite;
+    }
+
+    .orb.speaking::before {
+      background: var(--tint-green);
+      box-shadow: 0 0 10px rgba(48,209,88,0.6);
+      /* (E) 0.5s pulse = ~120 BPM, approximates speech syllable rhythm (~200ms/syllable) */
+      animation: speak-pulse 0.5s ease infinite;
+    }
+    .orb.speaking::after {
+      background: radial-gradient(circle at 35% 35%, rgba(48,209,88,0.18), transparent 70%);
+    }
+
+    .orb.error::before {
+      background: var(--tint-red);
+      box-shadow: 0 0 10px rgba(255,69,58,0.5);
+    }
+    .orb.error::after {
+      background: radial-gradient(circle at 35% 35%, rgba(255,69,58,0.15), transparent 70%);
+    }
+
+    @keyframes orb-glow {
+      0%, 100% { opacity: 1; transform: translate(-50%,-50%) scale(1); }
+      50% { opacity: 0.6; transform: translate(-50%,-50%) scale(1.2); }
+    }
+
+    @keyframes spin { to { transform: translate(-50%,-50%) rotate(360deg); } }
+
+    @keyframes speak-pulse {
+      0%, 100% { transform: translate(-50%,-50%) scale(1); }
+      25% { transform: translate(-50%,-50%) scale(1.4); }
+      75% { transform: translate(-50%,-50%) scale(0.8); }
+    }
+
+    @keyframes pulse-bg {
+      0%, 100% { opacity: 0.5; }
+      50% { opacity: 1; }
+    }
+
+    .header-info { flex: 1; min-width: 0; }
+
+    .header-title {
+      /* (A) Apple body text = 14pt, semibold for emphasis */
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.2px;
+      line-height: 1.2;
+      color: var(--label-primary);
+    }
+
+    .header-title .hi { color: var(--tint-blue); }
+
+    .header-sub {
+      /* (A) Apple footnote = 13pt, caption2 = 11pt. 12px splits the difference for compact UI */
+      font-size: 12px;
+      color: var(--label-secondary);
+      line-height: 1.3;
+      margin-top: 2px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .header-btns {
+      display: flex;
+      gap: 6px;
+    }
+
+    .hbtn {
+      /* (A) Apple HIG minimum macOS click target = 22pt. 28px > 22pt. On 4pt grid. */
+      width: 28px; height: 28px;
+      border-radius: 50%;
+      border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(255,255,255,0.08);
+      color: var(--label-secondary);
+      font-size: 12px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: all 0.2s ease-in-out;
+    }
+
+    .hbtn:hover {
+      background: rgba(255,255,255,0.16);
+      color: var(--label-primary);
+    }
+
+    .hbtn.close:hover {
+      background: rgba(255,69,58,0.25);
+      color: var(--tint-red);
+    }
+
+    /* Mic toggle button */
+    .hbtn.mic {
+      position: relative;
+    }
+    .hbtn.mic svg {
+      width: 14px; height: 14px;
+      fill: currentColor;
+    }
+    .hbtn.mic.muted {
+      background: rgba(255,69,58,0.18);
+      border-color: rgba(255,69,58,0.30);
+      color: var(--tint-red);
+    }
+    .hbtn.mic.muted:hover {
+      background: rgba(255,69,58,0.30);
+    }
+    /* Diagonal strike-through line for muted state */
+    .hbtn.mic.muted::after {
+      content: '';
+      position: absolute;
+      width: 20px; height: 2px;
+      background: var(--tint-red);
+      border-radius: 1px;
+      transform: rotate(-45deg);
+      top: 50%; left: 50%;
+      margin-top: -1px; margin-left: -10px;
+    }
+
+    /* ============ CONTENT ============ */
+    .body-area {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      overflow-x: hidden;
+      min-height: 0;
+    }
+
+    /* ============ GLASS CARD ============ */
+    .gcard {
+      display: none;
+      /* (A) Apple 4pt grid: 8px top margin, 12px side margins */
+      margin: 8px 12px 0;
+      padding: 12px;
+      background: var(--surface-card);
+      border: 1px solid var(--border-card);
+      /* (A) Apple small card radius ~10-13pt. 12px on 4pt grid */
+      border-radius: 12px;
+      flex-shrink: 0;
+      position: relative;
+      overflow: hidden;
+      transition: all 0.3s ease-in-out;
+      /* Hidden by default — shown only when content arrives */
+      display: none;
+    }
+
+    /* (A) 150ms animation = faster response, still within Apple HIG range */
+    .gcard.vis { display: block; animation: card-in 0.15s ease-out; }
+
+    @keyframes card-in {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Card inner light shimmer (E: decorative) */
+    .gcard::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: 12px;
+      background: linear-gradient(135deg, rgba(255,255,255,0.04) 0%, transparent 50%);
+      pointer-events: none;
+      transition: opacity 0.3s;
+    }
+
+    .gcard.active {
+      border-color: rgba(10,132,255,0.35);
+      background: var(--surface-card-active);
+    }
+
+    .gcard.active::before {
+      background: linear-gradient(135deg, rgba(10,132,255,0.08) 0%, transparent 50%);
+    }
+
+    .gcard-label {
+      /* (A) Apple caption2 = 11pt, bold for section headers */
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      /* (A) Apple HIG: tracking for small caps ~0.06em. At 11px: 0.06*11 = 0.66 -> 0.8px */
+      letter-spacing: 0.8px;
+      color: var(--label-tertiary);
+      margin-bottom: 4px;
+      text-shadow: 0 1px 2px rgba(0,0,0,0.3);
+    }
+
+    .gcard-body {
+      /* (A) Apple body = 14pt, (B) WCAG line-height >= 1.5 */
+      font-size: 14px;
+      line-height: 1.5;
+      word-wrap: break-word;
+    }
+
+    .gcard-body .interim {
+      color: var(--label-secondary);
+      font-style: italic;
+    }
+    .gcard-body .final {
+      color: var(--label-primary);
+    }
+
+    /* Live transcription cursor */
+    .gcard-body .cursor {
+      display: inline-block;
+      width: 2px;
+      height: 1em;
+      background: var(--tint-blue);
+      margin-left: 2px;
+      vertical-align: text-bottom;
+      animation: blink 0.6s ease-in-out infinite;
+    }
+    @keyframes blink {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0; }
+    }
+
+    /* ============ COMMAND PILL ============ */
+    .cmd-pill {
+      display: none;
+      /* (A) 4pt grid: 8px top, 12px sides */
+      margin: 8px 12px 0;
+      padding: 8px 12px;
+      background: rgba(10,132,255,0.14);
+      border: 1px solid rgba(10,132,255,0.25);
+      /* (C) border-radius > half expected height -> stadium/pill shape */
+      border-radius: 16px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--tint-blue-light);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .cmd-pill.vis { display: block; }
+
+    /* ============ STEPS ============ */
+    .steps-wrap {
+      display: none;
+      flex: 1;
+      flex-direction: column;
+      /* (A) 4pt grid */
+      margin: 8px 12px 0;
+      min-height: 0;
+      overflow: hidden;
+      /* Hidden by default — shown only when command starts */
+      display: none;
+    }
+
+    .steps-wrap.vis { display: flex; animation: card-in 0.25s ease-in-out; }
+
+    .steps-hdr {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      color: var(--label-tertiary);
+      margin-bottom: 4px;
+      text-shadow: 0 1px 2px rgba(0,0,0,0.3);
+    }
+
+    .steps-list {
+      flex: 1;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+
+    .srow {
+      display: flex;
+      align-items: flex-start;
+      /* (A) 4pt grid: 8px gap */
+      gap: 8px;
+      /* (A) 4pt grid: 4px vertical, 8px horizontal */
+      padding: 4px 8px;
+      border-radius: 8px;
+      animation: fade-up 0.25s ease-in-out;
+      margin-bottom: 2px;
+    }
+
+    .srow:last-child {
+      background: rgba(255,255,255,0.06);
+    }
+
+    @keyframes fade-up {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .sbadge {
+      /* (C) 24x20 fits 2-digit numbers at 11px font */
+      min-width: 24px; height: 20px;
+      padding: 0 4px;
+      border-radius: 10px;
+      background: var(--surface-badge);
+      border: 1px solid rgba(255,255,255,0.14);
+      /* (A) Apple minimum text = 11pt */
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--label-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .srow:last-child .sbadge {
+      background: rgba(10,132,255,0.18);
+      border-color: rgba(10,132,255,0.30);
+      color: var(--tint-blue-light);
+    }
+
+    .stool {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--label-primary);
+    }
+
+    .sdesc {
+      font-size: 12px;
+      color: var(--label-secondary);
+      margin-left: 4px;
+    }
+
+    .steps-spinner {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px 0;
+      font-size: 12px;
+      color: var(--label-tertiary);
+    }
+
+    /* ============ RESULT ============ */
+    .result-wrap {
+      display: none;
+      /* (A) 4pt grid */
+      margin: 8px 12px 12px;
+      flex-shrink: 0;
+    }
+
+    .result-wrap.vis { display: block; animation: card-in 0.25s ease-in-out; }
+
+    .result-box {
+      padding: 12px;
+      border-radius: 12px;
+      border: 1px solid rgba(255,255,255,0.12);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .result-box::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(135deg, rgba(255,255,255,0.03) 0%, transparent 50%);
+      pointer-events: none;
+    }
+
+    .result-box.ok {
+      background: rgba(48,209,88,0.12);
+      border-color: rgba(48,209,88,0.25);
+    }
+
+    .result-box.err {
+      background: rgba(255,69,58,0.12);
+      border-color: rgba(255,69,58,0.25);
+    }
+
+    .rlabel {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      margin-bottom: 4px;
+    }
+
+    .result-box.ok .rlabel { color: var(--tint-green); }
+    .result-box.err .rlabel { color: var(--tint-red); }
+
+    .rtext {
+      font-size: 13px;
+      line-height: 1.5;
+      word-wrap: break-word;
+      /* (C) 13px * 1.5 = 19.5px/line. 120px = ~6 lines = ~180 visible chars.
+         Combined with slice(0,300) in JS = most content visible without scroll. */
+      max-height: 120px;
+      overflow-y: auto;
+      color: var(--label-primary);
+    }
+
+    .result-box.err .rtext { color: var(--tint-red-light); }
+
+    /* ============ DISCONNECTED ============ */
+    .dc-bar {
+      display: none;
+      /* (A) 4pt grid: 8px vertical, 12px horizontal */
+      padding: 8px 12px;
+      background: rgba(255,69,58,0.14);
+      border-top: 1px solid rgba(255,69,58,0.22);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--tint-red);
+      text-align: center;
+      flex-shrink: 0;
+    }
+
+    .dc-bar.vis { display: block; }
+
+    /* ============ COLLAPSED TAB MODE ============ */
+    .tab-pill {
+      display: none;
+      /* (D) Fill entire NSPanel when collapsed — matches Swift pill frame exactly */
+      position: fixed;
+      inset: 0;
+      /* (D) Matches Swift pillHeight / 2.0 = 36/2 = 18. Geometric: half-height = stadium ends */
+      border-radius: 18px;
+      background: rgba(18,18,24,0.82);
+      backdrop-filter: saturate(200%) blur(32px);
+      -webkit-backdrop-filter: saturate(200%) blur(32px);
+      border: 1px solid rgba(255,255,255,0.18);
+      cursor: grab;
+      align-items: center;
+      justify-content: center;
+      /* (A) 4pt grid */
+      gap: 8px;
+      z-index: 100;
+    }
+
+    body.native .tab-pill {
+      /* (D) NSVisualEffectView provides vibrancy — no additional glass needed */
+      background: transparent;
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+      border: none;
+    }
+
+    .tab-pill:hover {
+      background: rgba(26,26,34,0.90);
+    }
+    body.native .tab-pill:hover {
+      background: rgba(255,255,255,0.06);
+    }
+
+    .tab-pill .tab-orb {
+      /* (C) 10px in 36px pill = 28% — same proportion as main orb dot (10/32 = 31%) */
+      width: 10px; height: 10px;
+      border-radius: 50%;
+      background: var(--label-tertiary);
+      flex-shrink: 0;
+      transition: all 0.3s ease-in-out;
+    }
+
+    .tab-pill .tab-orb.listening {
+      background: var(--tint-blue);
+      box-shadow: 0 0 6px rgba(10,132,255,0.5);
+    }
+
+    .tab-pill .tab-orb.processing {
+      background: var(--tint-blue);
+      animation: spin 1.0s linear infinite;
+    }
+
+    .tab-pill .tab-orb.error {
+      background: var(--tint-red);
+    }
+
+    .tab-pill .tab-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--label-secondary);
+      white-space: nowrap;
+    }
+
+    /* Muted indicator on tab pill orb */
+    .tab-pill .tab-orb.muted {
+      background: var(--tint-red);
+      opacity: 0.5;
+      animation: none;
+    }
+
+    body.collapsed .glass-shell { display: none; }
+    body.collapsed .tab-pill { display: flex; }
+
+    /* ============ RECORDING STATE ============ */
+    /* (E) Red border + pulse for macro recording. 2px solid = visually distinct from glass effect */
+    .glass-shell.recording {
+      border: 2px solid rgba(255, 69, 58, 0.7);
+      animation: rec-pulse 1.5s ease-in-out infinite;
+    }
+    @keyframes rec-pulse {
+      0%, 100% { border-color: rgba(255, 69, 58, 0.7); }
+      50% { border-color: rgba(255, 69, 58, 0.25); }
+    }
+
+    .rec-indicator {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      margin: 0 12px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+    .glass-shell.recording .rec-indicator { display: flex; }
+
+    .rec-dot {
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: var(--tint-red);
+      animation: rec-blink 1s ease-in-out infinite;
+    }
+    @keyframes rec-blink {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+
+    .rec-text {
+      font-size: 11px; font-weight: 600;
+      color: var(--tint-red);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    .rec-steps {
+      font-size: 11px; font-weight: 600;
+      color: var(--label-secondary);
+      margin-left: auto;
+    }
+
+    /* Recording step rows — red-tinted badges */
+    .srow.rec .sbadge {
+      background: rgba(255, 69, 58, 0.2);
+      color: var(--tint-red-light);
+    }
+
+    /* Tab pill recording state */
+    .tab-pill .tab-orb.recording {
+      background: var(--tint-red);
+      animation: rec-blink 1s ease-in-out infinite;
+    }
+
+    /* ============ REPLAY PROGRESS ============ */
+    .replay-bar {
+      display: none;
+      margin: 0 12px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+    }
+    .replay-bar.vis { display: block; }
+
+    .replay-bar-info {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .replay-bar-label {
+      font-size: 11px; font-weight: 600;
+      color: var(--label-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    .replay-bar-count {
+      font-size: 11px; font-weight: 600;
+      color: var(--label-tertiary);
+    }
+    .replay-track {
+      height: 4px;
+      background: rgba(255,255,255,0.08);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .replay-fill {
+      height: 100%;
+      border-radius: 2px;
+      background: var(--tint-blue);
+      transition: width 0.3s ease-in-out;
+      width: 0%;
+    }
+
+    /* Tier badges for replay steps */
+    .srow .tier-badge {
+      display: inline-block;
+      font-size: 9px;
+      font-weight: 700;
+      padding: 1px 4px;
+      border-radius: 3px;
+      margin-left: 4px;
+      vertical-align: middle;
+    }
+    .tier-badge.t1 {
+      background: rgba(48, 209, 88, 0.2);
+      color: var(--tint-green);
+    }
+    .tier-badge.t2 {
+      background: rgba(10, 132, 255, 0.2);
+      color: var(--tint-blue-light);
+    }
+
+    /* ============ SCROLLBAR ============ */
+    ::-webkit-scrollbar { width: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.18); border-radius: 2px; }
+
+    /* ============ MACRO LIBRARY PANEL ============ */
+    .macro-panel {
+      display: none;
+      flex-direction: column;
+      position: absolute;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(10,10,15,0.98);
+      z-index: 100;
+      overflow: hidden;
+    }
+    .macro-panel.active { display: flex; }
+    .macro-panel-header {
+      display: flex; align-items: center; gap: 8px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .macro-panel-title { font-size: 14px; font-weight: 600; flex: 1; }
+    .macro-panel-close {
+      background: none; border: none; color: var(--label-secondary);
+      cursor: pointer; font-size: 16px; padding: 4px 8px; border-radius: 6px;
+    }
+    .macro-panel-close:hover { background: var(--surface-card); }
+    .macro-search {
+      padding: 8px 16px;
+    }
+    .macro-search input {
+      width: 100%; padding: 8px 12px 8px 32px;
+      background: var(--surface-card); border: 1px solid var(--border-card);
+      border-radius: 8px; color: var(--label-primary);
+      font-size: 13px; font-family: inherit;
+    }
+    .macro-search input:focus {
+      outline: none; border-color: var(--tint-blue);
+      box-shadow: 0 0 0 2px rgba(10,132,255,0.15);
+    }
+    .macro-search input::placeholder { color: var(--label-tertiary); }
+    .macro-search-wrap { position: relative; }
+    .macro-search-icon {
+      position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+      color: var(--label-tertiary); font-size: 14px; pointer-events: none;
+    }
+    .macro-grid {
+      flex: 1; overflow-y: auto; padding: 8px 16px;
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
+      align-content: start;
+    }
+    .macro-card {
+      background: var(--surface-card); border: 1px solid var(--border-card);
+      border-radius: 10px; padding: 10px; cursor: pointer;
+      transition: all 0.2s ease; position: relative;
+    }
+    .macro-card:hover {
+      border-color: var(--tint-blue);
+      background: var(--surface-card-active);
+      transform: translateY(-1px);
+      box-shadow: 0 4px 12px rgba(10,132,255,0.12);
+    }
+    .macro-card-name {
+      font-size: 12px; font-weight: 600; color: var(--label-primary);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      margin-bottom: 4px;
+    }
+    .macro-card-meta {
+      display: flex; justify-content: space-between;
+      font-size: 10px; color: var(--label-tertiary); margin-bottom: 6px;
+    }
+    .macro-card-app {
+      font-size: 10px; color: var(--tint-blue); opacity: 0.8;
+      margin-bottom: 6px;
+    }
+    .macro-card-btns { display: flex; gap: 4px; }
+    .macro-card-btns button {
+      flex: 1; padding: 4px 0; border: none; border-radius: 6px;
+      font-size: 10px; font-weight: 600; cursor: pointer;
+      font-family: inherit; transition: all 0.15s ease;
+    }
+    .mcbtn-run { background: var(--tint-blue); color: #fff; }
+    .mcbtn-run:hover { background: #2d9aff; }
+    .mcbtn-del { background: rgba(255,69,58,0.12); color: var(--tint-red); }
+    .mcbtn-del:hover { background: rgba(255,69,58,0.25); }
+    .macro-empty {
+      grid-column: 1 / -1; text-align: center; padding: 40px 20px;
+      color: var(--label-tertiary); font-size: 13px;
+    }
+    .macro-empty-icon { font-size: 32px; margin-bottom: 8px; opacity: 0.5; }
+    .macro-count {
+      padding: 4px 16px 8px; font-size: 10px; color: var(--label-tertiary);
+    }
+
+    /* Library button in header */
+    .hbtn.lib { position: relative; }
+    .hbtn.lib svg { width: 14px; height: 14px; fill: currentColor; }
+    .hbtn.lib .lib-badge {
+      position: absolute; top: -2px; right: -2px;
+      background: var(--tint-blue); color: #fff;
+      font-size: 8px; font-weight: 700; min-width: 14px; height: 14px;
+      border-radius: 7px; display: flex; align-items: center; justify-content: center;
+      padding: 0 3px;
+    }
+    .hbtn.lib .lib-badge:empty { display: none; }
+
+    /* ============ ERROR RECOVERY OVERLAY ============ */
+    .error-recovery {
+      display: none; position: absolute; inset: 0;
+      background: rgba(10,10,15,0.95); z-index: 200;
+      flex-direction: column; align-items: center; justify-content: center;
+      padding: 24px; text-align: center;
+    }
+    .error-recovery.active { display: flex; }
+    .error-recovery-icon { font-size: 28px; margin-bottom: 12px; color: var(--tint-red); }
+    .error-recovery-title {
+      font-size: 14px; font-weight: 600; color: var(--label-primary); margin-bottom: 4px;
+    }
+    .error-recovery-detail {
+      font-size: 12px; color: var(--label-secondary); margin-bottom: 16px;
+      max-width: 240px; line-height: 1.4;
+    }
+    .error-recovery-btns {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px; width: 100%;
+      max-width: 240px;
+    }
+    .err-btn {
+      padding: 8px 12px; border: 1px solid var(--border-card); border-radius: 8px;
+      background: var(--surface-card); color: var(--label-primary);
+      font-size: 12px; font-weight: 500; cursor: pointer;
+      font-family: inherit; transition: all 0.15s ease;
+    }
+    .err-btn:hover { background: var(--surface-card-active); border-color: var(--tint-blue); }
+    .err-btn.skip { color: var(--label-secondary); }
+    .err-btn.retry { color: var(--tint-blue); }
+    .err-btn.manual { color: var(--tint-green); grid-column: 1 / -1; }
+    .err-btn.abort { color: var(--tint-red); grid-column: 1 / -1; background: rgba(255,69,58,0.08); }
+
+    /* ============ CONFIRM DIALOG ============ */
+    .confirm-dialog {
+      display: none; position: absolute; inset: 0;
+      background: rgba(10,10,15,0.9); z-index: 300;
+      flex-direction: column; align-items: center; justify-content: center;
+      padding: 24px;
+    }
+    .confirm-dialog.active { display: flex; }
+    .confirm-box {
+      background: var(--surface-card); border: 1px solid var(--border-card);
+      border-radius: 12px; padding: 20px; text-align: center;
+      max-width: 240px; width: 100%;
+    }
+    .confirm-box p { font-size: 13px; color: var(--label-primary); margin-bottom: 16px; }
+    .confirm-btns { display: flex; gap: 8px; }
+    .confirm-btns button {
+      flex: 1; padding: 8px; border: none; border-radius: 8px;
+      font-size: 12px; font-weight: 600; cursor: pointer; font-family: inherit;
+    }
+    .confirm-cancel { background: var(--surface-card); color: var(--label-secondary); border: 1px solid var(--border-card) !important; }
+    .confirm-ok { background: var(--tint-red); color: #fff; }
+
+    /* Replay tier indicators */
+    .replay-tier {
+      display: inline-flex; align-items: center; gap: 3px;
+      font-size: 9px; font-weight: 700; padding: 1px 5px;
+      border-radius: 4px; letter-spacing: 0.5px;
+    }
+    .replay-tier.t1 { background: rgba(48,209,88,0.15); color: var(--tint-green); }
+    .replay-tier.t2 { background: rgba(255,214,10,0.15); color: #FFD60A; }
+    .replay-tier.t3 { background: rgba(191,90,242,0.15); color: var(--tint-purple); }
+
+
+    
+    
+    /* Voice agent power button */
+    .hbtn.power {
+      position: relative;
+    }
+    .hbtn.power.off {
+      color: var(--tint-red);
+      background: rgba(255,69,58,0.15);
+      border-color: rgba(255,69,58,0.3);
+    }
+    .hbtn.power svg { width: 14px; height: 14px; }
+    .power-indicator {
+      position: absolute;
+      bottom: 2px;
+      right: 2px;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--tint-green);
+    }
+    .hbtn.power.off .power-indicator {
+      background: var(--tint-red);
+    }
+
+    /* ============ FEATURE BAR (second row below header) ============ */
+    .feature-bar {
+      display: flex;
+      gap: 6px;
+      padding: 0 16px 8px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .fbtn {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 30px;
+      border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.10);
+      background: rgba(255,255,255,0.05);
+      color: var(--label-tertiary);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.3px;
+      text-transform: uppercase;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      position: relative;
+    }
+    .fbtn:hover {
+      background: rgba(255,255,255,0.10);
+      color: var(--label-secondary);
+    }
+    .fbtn.active {
+      background: rgba(255,255,255,0.10);
+      color: var(--label-primary);
+      border-color: rgba(255,255,255,0.18);
+    }
+    .fbtn svg { width: 13px; height: 13px; flex-shrink: 0; }
+    .fbtn .fbtn-dot {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      display: none;
+    }
+    .fbtn.rec-active { color: var(--tint-red-light); border-color: rgba(255,69,58,0.3); background: rgba(255,69,58,0.08); }
+    .fbtn.rec-active .fbtn-dot { display: block; background: var(--tint-red); animation: meet-pulse 1.5s ease-in-out infinite; }
+    .fbtn.proxy-active { color: var(--tint-green); border-color: rgba(48,209,88,0.3); background: rgba(48,209,88,0.08); }
+    .fbtn.proxy-active .fbtn-dot { display: block; background: var(--tint-green); animation: meet-pulse 1.5s ease-in-out infinite; }
+    .fbtn.proxy-muted { color: var(--tint-red); border-color: rgba(255,69,58,0.3); }
+    /* Macro record button active (recording) state */
+    .fbtn.macro-rec-active { color: var(--tint-red); border-color: rgba(255,69,58,0.4); background: rgba(255,69,58,0.12); }
+    .fbtn.macro-rec-active svg { animation: rec-blink 1s ease-in-out infinite; }
+
+    /* System mic mute indicator */
+    .hbtn.mic.muted {
+      color: var(--tint-red);
+      background: rgba(255,69,58,0.15);
+      border-color: rgba(255,69,58,0.3);
+    }
+    .hbtn.mic.muted svg { opacity: 0.6; }
+    .hbtn.mic.muted::after {
+      content: '';
+      position: absolute;
+      width: 2px;
+      height: 18px;
+      background: var(--tint-red);
+      transform: rotate(45deg);
+      border-radius: 1px;
+    }
+
+    /* ============ MEETING NOTES ============ */
+    
+    .hbtn.meet { position: relative; }
+    .hbtn.meet svg { width: 14px; height: 14px; fill: currentColor; }
+    .hbtn.meet.active { color: var(--tint-red); }
+    .hbtn.meet.active .meet-dot {
+      display: block;
+    }
+    .meet-dot {
+      display: none;
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      width: 6px;
+      height: 6px;
+      background: var(--tint-red);
+      border-radius: 50%;
+      animation: meet-pulse 1.5s ease-in-out infinite;
+    }
+    @keyframes meet-pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.5; transform: scale(1.3); }
+    }
+
+    .meet-panel {
+      display: none;
+      padding: 0 12px 8px;
+    }
+    .meet-panel.vis { display: block; animation: card-in 0.15s ease-out; }
+
+    .meet-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 0;
+    }
+    .meet-status {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--tint-red-light);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    .meet-status.done { color: var(--tint-green); }
+    .meet-status.processing { color: var(--tint-blue-light); }
+    .meet-timer {
+      font-size: 12px;
+      font-family: 'SF Mono', 'Menlo', monospace;
+      color: var(--label-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .meet-transcript {
+      max-height: 120px;
+      overflow-y: auto;
+      font-size: 11px;
+      color: var(--label-secondary);
+      line-height: 1.5;
+      padding: 6px 8px;
+      background: var(--surface-card);
+      border-radius: 8px;
+      border: 1px solid var(--border-card);
+      margin: 4px 0;
+    }
+    .meet-transcript:empty { display: none; }
+    .meet-transcript .mt-line {
+      padding: 2px 0;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .meet-transcript .mt-line:last-child { border-bottom: none; }
+
+    .meet-notes {
+      padding: 4px 0;
+    }
+    .meet-notes:empty { display: none; }
+    .meet-section {
+      margin: 4px 0;
+    }
+    .meet-section-title {
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--label-tertiary);
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      padding: 2px 0;
+    }
+    .meet-section-title.topics { color: var(--tint-blue-light); }
+    .meet-section-title.actions { color: var(--tint-red-light); }
+    .meet-section-title.decisions { color: var(--tint-green); }
+    .meet-section-title.keypoints { color: var(--tint-purple); }
+    .meet-item {
+      font-size: 11px;
+      color: var(--label-secondary);
+      padding: 2px 0 2px 12px;
+      position: relative;
+      line-height: 1.4;
+    }
+    .meet-item::before {
+      content: '';
+      position: absolute;
+      left: 2px;
+      top: 8px;
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: var(--label-tertiary);
+    }
+    .meet-item.action::before {
+      background: var(--tint-red);
+      border-radius: 1px;
+      width: 6px;
+      height: 6px;
+      top: 7px;
+      left: 1px;
+    }
+
+    .meet-summary {
+      display: none;
+      max-height: 200px;
+      overflow-y: auto;
+      font-size: 11px;
+      color: var(--label-secondary);
+      line-height: 1.5;
+      padding: 8px;
+      background: var(--surface-card);
+      border-radius: 8px;
+      border: 1px solid var(--border-card);
+      margin: 4px 0;
+      white-space: pre-wrap;
+    }
+    .meet-summary.vis { display: block; }
+    .meet-summary h1, .meet-summary h2 {
+      font-size: 12px;
+      color: var(--label-primary);
+      margin: 6px 0 2px;
+    }
+    .meet-summary h1 { font-size: 13px; margin-top: 0; }
+
+    /* ============ MEETING END CARD ============ */
+    .meet-end-card {
+      display: none;
+      padding: 0 12px 12px;
+      animation: card-in 0.2s ease-out;
+    }
+    .meet-end-card.vis { display: block; }
+
+    .meet-end-banner {
+      text-align: center;
+      padding: 12px 0 8px;
+    }
+    .meet-end-banner .meet-end-icon {
+      font-size: 24px;
+      line-height: 1;
+      margin-bottom: 4px;
+    }
+    .meet-end-banner .meet-end-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--label-primary);
+    }
+    .meet-end-banner .meet-end-duration {
+      font-size: 11px;
+      color: var(--label-tertiary);
+      font-family: 'SF Mono', 'Menlo', monospace;
+      margin-top: 2px;
+    }
+
+    .meet-end-field {
+      margin: 8px 0;
+    }
+    .meet-end-field label {
+      display: block;
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--label-tertiary);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin-bottom: 4px;
+    }
+    .meet-end-field input {
+      width: 100%;
+      padding: 6px 8px;
+      font-size: 12px;
+      background: var(--surface-card);
+      border: 1px solid var(--border-card);
+      border-radius: 6px;
+      color: var(--label-primary);
+      outline: none;
+      box-sizing: border-box;
+    }
+    .meet-end-field input:focus {
+      border-color: var(--tint-blue);
+    }
+
+    .meet-end-summary-preview {
+      max-height: 80px;
+      overflow-y: auto;
+      font-size: 10px;
+      color: var(--label-secondary);
+      line-height: 1.4;
+      padding: 6px 8px;
+      background: var(--surface-card);
+      border-radius: 6px;
+      border: 1px solid var(--border-card);
+      margin: 6px 0;
+      white-space: pre-wrap;
+    }
+    .meet-end-summary-preview:empty { display: none; }
+
+    .meet-end-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .meet-end-btn {
+      flex: 1;
+      padding: 8px 0;
+      border: none;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+    .meet-end-btn:hover { opacity: 0.85; }
+    .meet-end-btn:active { opacity: 0.7; }
+    .meet-end-btn.save {
+      background: var(--tint-green);
+      color: #fff;
+    }
+    .meet-end-btn.discard {
+      background: var(--surface-card);
+      color: var(--tint-red);
+      border: 1px solid var(--border-card);
+    }
+    .meet-end-btn.new-meeting {
+      background: var(--tint-blue);
+      color: #fff;
+      width: 100%;
+    }
+
+    .meet-end-status {
+      text-align: center;
+      font-size: 11px;
+      color: var(--label-tertiary);
+      padding: 6px 0;
+    }
+    .meet-end-status.saved { color: var(--tint-green); }
+    .meet-end-status.deleted { color: var(--tint-red); }
+
+    /* ============ MEETING TITLE INPUT (in-session) ============ */
+    .meet-title-row {
+      display: flex;
+      gap: 4px;
+      align-items: center;
+      padding: 4px 0 2px;
+    }
+    .meet-title-input {
+      flex: 1;
+      background: var(--surface-card);
+      border: 1px solid var(--border-card);
+      border-radius: 6px;
+      color: var(--label-primary);
+      font-size: 11px;
+      padding: 4px 8px;
+      outline: none;
+    }
+    .meet-title-input:focus {
+      border-color: var(--tint-blue);
+    }
+    .meet-title-input::placeholder {
+      color: var(--label-tertiary);
+    }
+
+    /* ============ CONTEXT SELECTOR PANEL ============ */
+    .ctx-panel {
+      display: none;
+      padding: 0 12px 8px;
+    }
+    .ctx-panel.vis { display: block; animation: card-in 0.15s ease-out; }
+    .ctx-header {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--label-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      padding: 6px 0 4px;
+    }
+    .ctx-hint {
+      font-size: 10px;
+      color: var(--label-tertiary);
+      padding: 0 0 6px;
+    }
+    .ctx-list {
+      max-height: 180px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .ctx-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      background: var(--surface-card);
+      border: 1px solid var(--border-card);
+      border-radius: 8px;
+      cursor: pointer;
+      transition: border-color 0.15s;
+    }
+    .ctx-item:hover {
+      border-color: var(--label-tertiary);
+    }
+    .ctx-item.selected {
+      border-color: var(--tint-blue);
+      background: rgba(0,122,255,0.08);
+    }
+    .ctx-item-check {
+      width: 14px;
+      height: 14px;
+      border-radius: 3px;
+      border: 1.5px solid var(--label-tertiary);
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      color: transparent;
+    }
+    .ctx-item.selected .ctx-item-check {
+      border-color: var(--tint-blue);
+      background: var(--tint-blue);
+      color: #fff;
+    }
+    .ctx-item-info {
+      flex: 1;
+      min-width: 0;
+    }
+    .ctx-item-title {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--label-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .ctx-item-meta {
+      font-size: 9px;
+      color: var(--label-tertiary);
+      margin-top: 1px;
+    }
+    .ctx-actions {
+      display: flex;
+      gap: 6px;
+      padding: 8px 0 2px;
+    }
+    .ctx-btn {
+      flex: 1;
+      padding: 7px 0;
+      border: none;
+      border-radius: 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: center;
+    }
+    .ctx-btn.start {
+      background: var(--tint-green);
+      color: #fff;
+    }
+    .ctx-btn.skip {
+      background: var(--surface-card);
+      color: var(--label-secondary);
+      border: 1px solid var(--border-card);
+    }
+    .ctx-btn:hover { opacity: 0.85; }
+    .ctx-empty {
+      text-align: center;
+      font-size: 11px;
+      color: var(--label-tertiary);
+      padding: 16px 0;
+    }
+    /* Search & date filter bar */
+    .ctx-filter-row {
+      display: flex;
+      gap: 4px;
+      padding: 4px 0 6px;
+      align-items: center;
+    }
+    .ctx-search {
+      flex: 1;
+      background: var(--surface-card);
+      border: 1px solid var(--border-card);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 11px;
+      color: var(--label-primary);
+      outline: none;
+      font-family: inherit;
+    }
+    .ctx-search:focus {
+      border-color: var(--tint-blue);
+    }
+    .ctx-search::placeholder {
+      color: var(--label-tertiary);
+    }
+    .ctx-date-chips {
+      display: flex;
+      gap: 3px;
+      flex-shrink: 0;
+    }
+    .ctx-chip {
+      padding: 4px 7px;
+      border-radius: 6px;
+      font-size: 9px;
+      font-weight: 600;
+      cursor: pointer;
+      background: var(--surface-card);
+      color: var(--label-secondary);
+      border: 1px solid var(--border-card);
+      white-space: nowrap;
+    }
+    .ctx-chip.active {
+      background: var(--tint-blue);
+      color: #fff;
+      border-color: var(--tint-blue);
+    }
+    .ctx-chip:hover { opacity: 0.85; }
+    .ctx-search-status {
+      font-size: 9px;
+      color: var(--label-tertiary);
+      padding: 2px 0 0;
+    }
+
+    /* ============ LANGUAGE SELECTOR ============ */
+    .lang-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 3px;
+      padding: 4px 0 6px;
+      align-items: center;
+    }
+    .lang-label {
+      font-size: 9px;
+      font-weight: 700;
+      color: var(--label-tertiary);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin-right: 2px;
+    }
+    .lang-chip {
+      padding: 2px 7px;
+      font-size: 9px;
+      font-weight: 600;
+      border-radius: 10px;
+      border: 1px solid var(--border-card);
+      background: transparent;
+      color: var(--label-tertiary);
+      cursor: pointer;
+      transition: all 0.12s;
+      user-select: none;
+      -webkit-user-select: none;
+      line-height: 1.3;
+    }
+    .lang-chip.selected {
+      background: var(--tint-blue);
+      color: #fff;
+      border-color: var(--tint-blue);
+    }
+    .lang-chip:hover { opacity: 0.8; }
+    .lang-chip:active { opacity: 0.6; }
+
+    /* ============ MEETING PROXY ============ */
+    .hbtn.proxy { position: relative; }
+    .hbtn.proxy svg { width: 14px; height: 14px; fill: currentColor; }
+    .hbtn.proxy.active { color: var(--tint-green); }
+    .hbtn.proxy.active .proxy-dot {
+      display: block;
+    }
+    .hbtn.proxy.muted { color: var(--tint-red); }
+    .proxy-dot {
+      display: none;
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      width: 6px;
+      height: 6px;
+      background: var(--tint-green);
+      border-radius: 50%;
+      animation: proxy-pulse 2s ease-in-out infinite;
+    }
+    @keyframes proxy-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.4; }
+    }
+
+    
+    /* Proxy instructions input */
+    .proxy-instructions {
+      padding: 0 12px;
+      margin-bottom: 8px;
+    }
+    .proxy-instruct-input {
+      width: 100%;
+      background: rgba(255,255,255,0.06);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 8px;
+      color: var(--label-primary);
+      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 11px;
+      padding: 8px 10px;
+      resize: none;
+      outline: none;
+      transition: border-color 0.2s;
+    }
+    .proxy-instruct-input:focus {
+      border-color: rgba(48,209,88,0.5);
+    }
+    .proxy-instruct-input::placeholder {
+      color: var(--label-tertiary);
+      font-size: 10px;
+    }
+    .proxy-panel {
+      display: none;
+      padding: 0 12px 8px;
+    }
+    .proxy-panel.vis { display: block; animation: card-in 0.15s ease-out; }
+
+    .proxy-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 0;
+      gap: 6px;
+    }
+    .proxy-status {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--tint-green);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      flex: 1;
+    }
+    .proxy-status.generating { color: var(--tint-blue-light); }
+    .proxy-status.muted { color: var(--tint-red); }
+
+    .proxy-ctrl-btn {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-card);
+      background: var(--surface-card);
+      color: var(--label-secondary);
+      cursor: pointer;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+      transition: all 0.15s ease;
+    }
+    .proxy-ctrl-btn:hover { background: var(--surface-card-active); }
+    .proxy-ctrl-btn.active { background: var(--tint-green); color: #000; border-color: var(--tint-green); }
+    .proxy-ctrl-btn.muted { background: var(--tint-red); color: #fff; border-color: var(--tint-red); }
+
+    .proxy-context {
+      max-height: 80px;
+      overflow-y: auto;
+      font-size: 10px;
+      color: var(--label-tertiary);
+      line-height: 1.4;
+      padding: 4px 8px;
+      background: var(--surface-card);
+      border-radius: 8px;
+      border: 1px solid var(--border-card);
+      margin: 4px 0;
+      font-family: 'SF Mono', 'Menlo', monospace;
+    }
+    .proxy-context:empty { display: none; }
+    .proxy-context .ctx-line {
+      padding: 1px 0;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .proxy-context .ctx-line:last-child { border-bottom: none; }
+
+    .proxy-response-card {
+      display: none;
+      padding: 8px;
+      background: rgba(48, 209, 88, 0.08);
+      border-radius: 8px;
+      border: 1px solid rgba(48, 209, 88, 0.25);
+      margin: 4px 0;
+    }
+    .proxy-response-card.vis { display: block; animation: card-in 0.15s ease-out; }
+    .proxy-response-card.sent {
+      background: rgba(48, 209, 88, 0.04);
+      border-color: rgba(48, 209, 88, 0.12);
+    }
+
+    .proxy-response-text {
+      font-size: 12px;
+      color: var(--label-primary);
+      line-height: 1.5;
+      padding: 2px 0 6px;
+    }
+    .proxy-response-label {
+      font-size: 9px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      color: var(--tint-green);
+      padding-bottom: 2px;
+    }
+    .proxy-response-label.auto { color: var(--tint-blue-light); }
+    .proxy-response-label.sent { color: var(--label-tertiary); }
+
+    .proxy-actions {
+      display: flex;
+      gap: 6px;
+      padding-top: 4px;
+    }
+    .proxy-action-btn {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 12px;
+      border-radius: 6px;
+      border: none;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .proxy-action-btn.send {
+      background: var(--tint-green);
+      color: #000;
+    }
+    .proxy-action-btn.send:hover { filter: brightness(1.1); }
+    .proxy-action-btn.cancel {
+      background: var(--surface-card);
+      color: var(--label-secondary);
+      border: 1px solid var(--border-card);
+    }
+    .proxy-action-btn.cancel:hover { background: rgba(255,255,255,0.12); }
+
+    .proxy-generate-btn {
+      display: block;
+      width: 100%;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 6px 0;
+      border-radius: 8px;
+      border: 1px solid var(--border-card);
+      background: var(--surface-card);
+      color: var(--label-secondary);
+      cursor: pointer;
+      margin-top: 4px;
+      transition: all 0.15s ease;
+    }
+    .proxy-generate-btn:hover { background: var(--surface-card-active); color: var(--label-primary); }
+    .proxy-generate-btn:disabled { opacity: 0.4; cursor: default; }
+
+    </style>
+</head>
+<body>
+  <!-- Collapsed tab pill -->
+  <div class="tab-pill" id="tabPill">
+    <div class="tab-orb" id="tabOrb"></div>
+    <span class="tab-label" id="tabLabel">Hey Capy</span>
+  </div>
+
+  <!-- Full overlay panel -->
+  <div class="glass-shell" id="shell">
+    <div class="header">
+      <div class="orb" id="orb"></div>
+      <div class="header-info">
+        <div class="header-title">Hey <span class="hi">Capy</span></div>
+        <div class="header-sub" id="statusText">Connecting...</div>
+      </div>
+      <div class="header-btns">
+        <button class="hbtn mic" id="btnMic" title="Mute Capy (system mic)">
+          <svg viewBox="0 0 16 16"><path d="M8 1a2.5 2.5 0 0 0-2.5 2.5v4a2.5 2.5 0 0 0 5 0v-4A2.5 2.5 0 0 0 8 1zM4 7a.5.5 0 0 0-1 0 5 5 0 0 0 4.5 4.975V14H6a.5.5 0 0 0 0 1h4a.5.5 0 0 0 0-1H8.5v-2.025A5 5 0 0 0 13 7a.5.5 0 0 0-1 0 4 4 0 1 1-8 0z"/></svg>
+        </button>
+        <button class="hbtn power" id="btnPower" title="Stop/Start Capy Voice Agent">
+          <svg viewBox="0 0 16 16"><path d="M8 1v6h1V1H8zM4.354 4.354a.5.5 0 0 0-.708 0 6.5 6.5 0 1 0 8.708 0 .5.5 0 0 0-.708.708 5.5 5.5 0 1 1-7.292 0 .5.5 0 0 0 0-.708z" fill="currentColor"/><path d="M7.5 1h1v6h-1z" fill="currentColor"/></svg>
+          <span class="power-indicator"></span>
+        </button>
+        <button class="hbtn" id="btnMin" title="Minimize to tab">&#8722;</button>
+        <button class="hbtn close" id="btnClose" title="Close">&#10005;</button>
+      </div>
+    </div>
+
+    <!-- Feature bar: Notes, Proxy, Macros -->
+    <div class="feature-bar" id="featureBar">
+      <button class="fbtn" id="btnMeet" title="Record meeting notes">
+        <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="8" r="2.5" fill="currentColor"/></svg>
+        <span>Notes</span>
+        <span class="fbtn-dot" id="meetDot"></span>
+      </button>
+      <button class="fbtn" id="btnProxy" title="AI meeting proxy">
+        <svg viewBox="0 0 16 16"><path d="M4 4a4 4 0 0 1 8 0v1a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-.5l-1 2.5a.5.5 0 0 1-.46.5H5.96a.5.5 0 0 1-.46-.31L4.5 11H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2V4zm1 0v1h6V4a3 3 0 0 0-6 0z" fill="currentColor"/></svg>
+        <span>Proxy</span>
+        <span class="fbtn-dot" id="proxyDot"></span>
+      </button>
+      <button class="fbtn" id="btnRec" title="Start/stop macro recording">
+        <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5" fill="currentColor"/></svg>
+        <span id="btnRecLabel">Rec</span>
+      </button>
+      <button class="fbtn" id="btnLib" title="Macro library">
+        <svg viewBox="0 0 16 16"><path d="M2 2h3v3H2V2zm0 4.5h3v3H2v-3zm0 4.5h3v3H2v-3zM6.5 2H14v3H6.5V2zm0 4.5H14v3H6.5v-3zm0 4.5H14v3H6.5v-3z" fill="currentColor"/></svg>
+        <span>Macros</span>
+        <span class="lib-badge" id="libBadge"></span>
+      </button>
+    </div>
+
+    <!-- Recording indicator: HIDDEN by default, shown when glass-shell has .recording -->
+    <div class="rec-indicator" id="recIndicator">
+      <div class="rec-dot"></div>
+      <span class="rec-text">Recording</span>
+      <span class="rec-steps" id="recSteps">0 steps</span>
+    </div>
+
+    <div class="dc-bar" id="dcBar">Disconnected</div>
+
+    <!-- Replay progress bar -->
+    <div class="replay-bar" id="replayBar">
+      <div class="replay-bar-info">
+        <span class="replay-bar-label" id="replayLabel">Replaying</span>
+        <span class="replay-bar-count" id="replayCount">0 / 0</span>
+      </div>
+      <div class="replay-track">
+        <div class="replay-fill" id="replayFill"></div>
+      </div>
+    </div>
+
+    <div class="body-area" id="bodyArea">
+      <!-- Context selector panel: shown before starting a meeting -->
+      <div class="ctx-panel" id="ctxPanel">
+        <div class="ctx-header">Meeting Context</div>
+        <div class="ctx-hint">Select previous meetings to use as context (optional)</div>
+        <div class="ctx-filter-row">
+          <input type="text" class="ctx-search" id="ctxSearch" placeholder="Search meetings..." />
+          <div class="ctx-date-chips">
+            <div class="ctx-chip active" data-range="all" id="chipAll">All</div>
+            <div class="ctx-chip" data-range="7" id="chip7d">7d</div>
+            <div class="ctx-chip" data-range="30" id="chip30d">30d</div>
+            <div class="ctx-chip" data-range="90" id="chip90d">90d</div>
+          </div>
+        </div>
+        <div class="ctx-search-status" id="ctxSearchStatus"></div>
+        <div class="ctx-list" id="ctxList"></div>
+        <div class="ctx-actions">
+          <button class="ctx-btn skip" id="btnCtxSkip">Start Without Context</button>
+          <button class="ctx-btn start" id="btnCtxStart">Start with Selected</button>
+        </div>
+      </div>
+
+      <!-- Meeting notes panel: HIDDEN by default, shown when meeting is active -->
+      <div class="meet-panel" id="meetingPanel">
+        <div class="meet-header">
+          <span class="meet-status" id="meetStatus">Recording</span>
+          <span class="meet-timer" id="meetTimer">00:00</span>
+        </div>
+        <div class="meet-title-row">
+          <input type="text" class="meet-title-input" id="meetTitleInput" placeholder="Meeting title (optional)" />
+        </div>
+        <div class="lang-bar" id="meetLangBar">
+          <span class="lang-label">Lang</span>
+          <button class="lang-chip selected" data-lang="auto">Auto</button>
+          <button class="lang-chip" data-lang="en">EN</button>
+          <button class="lang-chip" data-lang="hi">HI</button>
+          <button class="lang-chip" data-lang="es">ES</button>
+          <button class="lang-chip" data-lang="fr">FR</button>
+          <button class="lang-chip" data-lang="de">DE</button>
+          <button class="lang-chip" data-lang="ja">JA</button>
+          <button class="lang-chip" data-lang="zh">ZH</button>
+          <button class="lang-chip" data-lang="ko">KO</button>
+          <button class="lang-chip" data-lang="ar">AR</button>
+          <button class="lang-chip" data-lang="pt">PT</button>
+          <button class="lang-chip" data-lang="ru">RU</button>
+        </div>
+        <div class="meet-transcript" id="meetTranscript"></div>
+        <div class="meet-notes" id="meetNotes"></div>
+        <div class="meet-summary" id="meetSummary"></div>
+      </div>
+
+      <!-- Meeting proxy panel: AI speaks in meetings -->
+      <div class="proxy-panel" id="proxyPanel">
+        <div class="proxy-header">
+          <span class="proxy-status" id="proxyStatus">Proxy Active</span>
+          <button class="proxy-ctrl-btn" id="btnAutopilot">Auto: OFF</button>
+          <button class="proxy-ctrl-btn" id="btnProxyMute">Mute</button>
+        </div>
+        <div class="proxy-instructions">
+          <textarea class="proxy-instruct-input" id="proxyInstructions"
+            placeholder="Instructions for AI (e.g. I'm the PM, be professional, focus on deadlines...)"
+            rows="2"></textarea>
+        </div>
+        <div class="lang-bar" id="proxyLangBar">
+          <span class="lang-label">Lang</span>
+          <button class="lang-chip selected" data-lang="auto">Auto</button>
+          <button class="lang-chip" data-lang="en">EN</button>
+          <button class="lang-chip" data-lang="hi">HI</button>
+          <button class="lang-chip" data-lang="es">ES</button>
+          <button class="lang-chip" data-lang="fr">FR</button>
+          <button class="lang-chip" data-lang="de">DE</button>
+          <button class="lang-chip" data-lang="ja">JA</button>
+          <button class="lang-chip" data-lang="zh">ZH</button>
+          <button class="lang-chip" data-lang="ko">KO</button>
+          <button class="lang-chip" data-lang="ar">AR</button>
+          <button class="lang-chip" data-lang="pt">PT</button>
+          <button class="lang-chip" data-lang="ru">RU</button>
+        </div>
+        <div class="proxy-context" id="proxyContext"></div>
+        <div class="proxy-response-card" id="proxyResponseCard">
+          <div class="proxy-response-label" id="proxyResponseLabel">Response</div>
+          <div class="proxy-response-text" id="proxyResponseText"></div>
+          <div class="proxy-actions" id="proxyActions">
+            <button class="proxy-action-btn send" id="btnProxySend">Send</button>
+            <button class="proxy-action-btn cancel" id="btnProxyCancel">Skip</button>
+          </div>
+        </div>
+        <button class="proxy-generate-btn" id="btnProxyGenerate">Generate Response</button>
+      </div>
+
+      <!-- Meeting End card: shown when meeting/proxy stops -->
+      <div class="meet-end-card" id="meetEndCard">
+        <div class="meet-end-banner">
+          <div class="meet-end-title" id="meetEndBannerTitle">Meeting Complete</div>
+          <div class="meet-end-duration" id="meetEndDuration">--:--</div>
+        </div>
+        <div class="meet-end-field" id="meetEndField">
+          <label>Meeting Title</label>
+          <input type="text" id="meetEndTitle" placeholder="Untitled Meeting" />
+        </div>
+        <div class="meet-end-summary-preview" id="meetEndSummary"></div>
+        <div class="meet-end-actions" id="meetEndActions">
+          <button class="meet-end-btn save" id="btnMeetSave">Save</button>
+          <button class="meet-end-btn discard" id="btnMeetDiscard">Discard</button>
+        </div>
+        <div class="meet-end-status" id="meetEndStatus"></div>
+        <button class="meet-end-btn new-meeting" id="btnNewMeeting" style="display:none; margin-top:8px;">New Meeting</button>
+      </div>
+
+      <!-- Transcript card: HIDDEN by default, shown on transcript/wake events -->
+      <div class="gcard" id="transcriptCard">
+        <div class="gcard-label">You said</div>
+        <div class="gcard-body" id="transcriptBody"></div>
+      </div>
+
+      <div class="cmd-pill" id="cmdPill"></div>
+
+      <!-- Steps: HIDDEN by default, shown when command_start arrives -->
+      <div class="steps-wrap" id="stepsWrap">
+        <div class="steps-hdr">Capy is doing</div>
+        <div class="steps-list" id="stepsList">
+          <div class="steps-spinner" id="stepsSpinner">Processing...</div>
+        </div>
+      </div>
+
+      <div class="result-wrap" id="resultWrap">
+        <div class="result-box" id="resultBox">
+          <div class="rlabel" id="resultLabel">Result</div>
+          <div class="rtext" id="resultText"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Macro library panel (slides over body-area) -->
+    <div class="macro-panel" id="macroPanel">
+      <div class="macro-panel-header">
+        <span class="macro-panel-title">Macros</span>
+        <input type="text" class="macro-search" id="macroSearchInput" placeholder="Search...">
+        <span class="macro-count" id="macroCount"></span>
+        <button class="macro-panel-close" id="macroPanelClose">&times;</button>
+      </div>
+      <div class="macro-grid" id="macroGrid"></div>
+    </div>
+
+    <!-- Error recovery dialog -->
+    <div class="error-recovery" id="errorRecovery" style="display:none">
+      <div class="err-title" id="errTitle">Error</div>
+      <div class="err-detail" id="errDetail"></div>
+      <div class="err-actions">
+        <button id="errSkip">Skip</button>
+        <button id="errRetry">Retry</button>
+        <button id="errManual">Manual</button>
+        <button id="errAbort">Abort</button>
+      </div>
+    </div>
+
+    <!-- Confirm dialog -->
+    <div class="confirm-dialog" id="confirmDialog" style="display:none">
+      <div class="confirm-msg" id="confirmMsg"></div>
+      <div class="confirm-actions">
+        <button id="confirmCancel">Cancel</button>
+        <button id="confirmOk">OK</button>
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    // ============================================================
+    // CONFIG
+    // ============================================================
+    const params = new URLSearchParams(window.location.search);
+    const TOKEN = params.get('token') || '';
+    const API_BASE = window.location.origin;
+    const IS_NATIVE = params.has('native');
+
+    if (IS_NATIVE) document.body.classList.add('native');
+
+    // Prevent selection in WKWebView (except inputs/textareas)
+    document.addEventListener('selectstart', e => {
+      if (e.target.closest('input, textarea, [contenteditable]')) return;
+      e.preventDefault();
+    }, true);
+    document.addEventListener('mousedown', e => {
+      if (e.target.closest('.hbtn, .fbtn, .tab-pill, #btnMic, .feature-bar, input, textarea, [contenteditable]')) return;
+      if (e.detail > 1) e.preventDefault();
+    });
+
+    // Ensure Cmd+V/C/X work in input fields (WKWebView NSPanel workaround)
+    document.addEventListener('keydown', e => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      const el = document.activeElement;
+      if (!el || !(el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
+
+      if (e.key === 'v') {
+        // Try native paste first via execCommand, then Clipboard API fallback
+        if (!document.execCommand('paste')) {
+          navigator.clipboard.readText().then(text => {
+            if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+              const s = el.selectionStart, end = el.selectionEnd;
+              el.value = el.value.slice(0, s) + text + el.value.slice(end);
+              el.selectionStart = el.selectionEnd = s + text.length;
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            } else {
+              document.execCommand('insertText', false, text);
+            }
+          }).catch(() => {});
+        }
+      } else if (e.key === 'a') {
+        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+          el.select();
+          e.preventDefault();
+        }
+      }
+      // Cmd+C and Cmd+X are handled natively by the browser
+    });
+
+    let connected = false;
+    let heartbeatTimer = null;
+    let stepCount = 0;
+    let currentOrbState = '';
+    let idleResetTimer = null;
+    let macroRecordingSteps = 0;
+    let micMuted = false;
+    let meetingActive = false;
+    let meetingTimerInterval = null;
+    let meetingStartTime = 0;
+    let proxyActive = false;
+    let proxyMuted = false;
+    let proxyAutoPilot = false;
+    let proxyHasPending = false;
+
+    const $ = id => document.getElementById(id);
+    const $orb = $('orb');
+    const $tabOrb = $('tabOrb');
+    const $tabLabel = $('tabLabel');
+    const $statusText = $('statusText');
+    const $dcBar = $('dcBar');
+    const $shell = $('shell');
+    const $recSteps = $('recSteps');
+    const $replayBar = $('replayBar');
+    const $replayLabel = $('replayLabel');
+    const $replayCount = $('replayCount');
+    const $replayFill = $('replayFill');
+    const $transcriptCard = $('transcriptCard');
+    const $transcriptBody = $('transcriptBody');
+    const $cmdPill = $('cmdPill');
+    const $stepsWrap = $('stepsWrap');
+    const $stepsList = $('stepsList');
+    const $stepsSpinner = $('stepsSpinner');
+    const $resultWrap = $('resultWrap');
+    const $resultBox = $('resultBox');
+    const $resultLabel = $('resultLabel');
+    const $resultText = $('resultText');
+
+    const $btnMic = $('btnMic');
+    const $btnRec = $('btnRec');
+    const $btnRecLabel = $('btnRecLabel');
+    const $btnMeet = $('btnMeet');
+    const $meetingPanel = $('meetingPanel');
+    const $meetStatus = $('meetStatus');
+    const $meetTimer = $('meetTimer');
+    const $meetTitleInput = $('meetTitleInput');
+    const $meetTranscript = $('meetTranscript');
+    const $meetNotes = $('meetNotes');
+    const $meetSummary = $('meetSummary');
+    const $ctxPanel = $('ctxPanel');
+    const $ctxList = $('ctxList');
+    const $btnCtxSkip = $('btnCtxSkip');
+    const $btnCtxStart = $('btnCtxStart');
+    const $ctxSearch = $('ctxSearch');
+    const $ctxSearchStatus = $('ctxSearchStatus');
+    const $btnProxy = $('btnProxy');
+    const $proxyPanel = $('proxyPanel');
+    const $proxyStatus = $('proxyStatus');
+    const $proxyContext = $('proxyContext');
+    const $proxyResponseCard = $('proxyResponseCard');
+    const $proxyResponseLabel = $('proxyResponseLabel');
+    const $proxyResponseText = $('proxyResponseText');
+    const $proxyActions = $('proxyActions');
+    const $btnAutopilot = $('btnAutopilot');
+    const $btnProxyMute = $('btnProxyMute');
+    const $proxyInstructions = $('proxyInstructions');
+    const $btnProxySend = $('btnProxySend');
+    const $btnProxyCancel = $('btnProxyCancel');
+    const $btnProxyGenerate = $('btnProxyGenerate');
+
+    // Meeting end card
+    const $meetEndCard = $('meetEndCard');
+    const $meetEndDuration = $('meetEndDuration');
+    const $meetEndTitle = $('meetEndTitle');
+    const $meetEndSummary = $('meetEndSummary');
+    const $meetEndActions = $('meetEndActions');
+    const $btnMeetSave = $('btnMeetSave');
+    const $btnMeetDiscard = $('btnMeetDiscard');
+    const $meetEndStatus = $('meetEndStatus');
+    const $btnNewMeeting = $('btnNewMeeting');
+    const $meetEndBannerTitle = $('meetEndBannerTitle');
+    const $meetEndField = $('meetEndField');
+
+    let lastMeetingId = null;    // ID of the last completed meeting (for rename/delete)
+    let lastMeetingDuration = 0; // seconds
+    let selectedContextIds = []; // meeting IDs selected for context
+    let _allCtxMeetings = [];    // full meeting list cached for filtering
+    let _ctxDateRange = 'all';   // active date filter: 'all', '7', '30', '90'
+    let _ctxSearchQuery = '';    // current search text
+    let _ctxSearchDebounce = null;
+    let _ctxContentResults = null; // content search results from backend
+    let _ctxFlowType = 'meeting'; // 'meeting' or 'proxy'
+    let activeMeetingId = null;  // ID of the currently active meeting (for rename)
+
+    // ============================================================
+    // LANGUAGE SELECTOR — multi-select for STT/TTS
+    // ============================================================
+    let selectedLangs = ['auto'];
+
+    function getWhisperLang() {
+      const specific = selectedLangs.filter(l => l !== 'auto');
+      if (specific.length === 1) return specific[0];
+      return 'auto';
+    }
+
+    function syncLangBars() {
+      document.querySelectorAll('.lang-chip').forEach(chip => {
+        chip.classList.toggle('selected', selectedLangs.includes(chip.dataset.lang));
+      });
+    }
+
+    function setupLangBar(barEl) {
+      barEl.querySelectorAll('.lang-chip').forEach(chip => {
+        chip.onclick = () => {
+          const lang = chip.dataset.lang;
+          if (lang === 'auto') {
+            selectedLangs = ['auto'];
+          } else {
+            selectedLangs = selectedLangs.filter(l => l !== 'auto');
+            if (selectedLangs.includes(lang)) {
+              selectedLangs = selectedLangs.filter(l => l !== lang);
+            } else {
+              selectedLangs.push(lang);
+            }
+            if (selectedLangs.length === 0) selectedLangs = ['auto'];
+          }
+          syncLangBars();
+
+          // Live-update server if proxy or notes are active
+          const whisperLang = getWhisperLang();
+          if (proxyActive) {
+            fetch(API_BASE + '/mproxy/language', {
+              method: 'POST',
+              headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ language: whisperLang, languages: selectedLangs }),
+            }).catch(() => {});
+          }
+          if (meetingActive) {
+            fetch(API_BASE + '/meeting/language', {
+              method: 'POST',
+              headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ language: whisperLang, languages: selectedLangs }),
+            }).catch(() => {});
+          }
+        };
+      });
+    }
+
+    const $meetLangBar = $('meetLangBar');
+    const $proxyLangBar = $('proxyLangBar');
+    if ($meetLangBar) setupLangBar($meetLangBar);
+    if ($proxyLangBar) setupLangBar($proxyLangBar);
+
+    function esc(s) {
+      const d = document.createElement('div');
+      d.textContent = s;
+      return d.innerHTML;
+    }
+
+    // ============================================================
+    // MIC TOGGLE — zero-latency direct call to localhost
+    // ============================================================
+    function setMicUI(muted) {
+      micMuted = muted;
+      if (muted) {
+        $btnMic.classList.add('muted');
+        $btnMic.title = 'Unmute microphone';
+        $tabOrb.classList.add('muted');
+      } else {
+        $btnMic.classList.remove('muted');
+        $btnMic.title = 'Toggle microphone';
+        $tabOrb.classList.remove('muted');
+      }
+    }
+
+    $btnMic.onclick = async () => {
+      // Optimistic UI update
+      const newState = !micMuted;
+      setMicUI(newState);
+
+      // BroadcastChannel relay for browser overlay
+      if (!IS_NATIVE) {
+        try {
+          const ch = new BroadcastChannel('capy-voice');
+          ch.postMessage({ type: newState ? 'mic_muted' : 'mic_unmuted' });
+          ch.close();
+        } catch (e) {}
+      }
+
+      try {
+        // System-level mic mute — actually stops Capy from hearing
+        const res = await fetch(API_BASE + '/voice/mic/toggle', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ systemLevel: true }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setMicUI(data.muted);
+        }
+      } catch (e) {
+        setMicUI(!micMuted);
+      }
+    };
+
+    // ============================================================
+    // VOICE AGENT POWER CONTROL
+    // ============================================================
+    const $btnPower = $('btnPower');
+    let voiceAgentRunning = true;
+
+    function setVoicePowerUI(running) {
+      voiceAgentRunning = running;
+      if ($btnPower) {
+        $btnPower.classList.toggle('off', !running);
+        $btnPower.title = running ? 'Stop Capy Voice Agent' : 'Start Capy Voice Agent';
+      }
+    }
+
+    if ($btnPower) {
+      $btnPower.onclick = async () => {
+        const action = voiceAgentRunning ? 'stop' : 'start';
+        setVoicePowerUI(!voiceAgentRunning);
+        try {
+          const res = await fetch(API_BASE + '/voice/power', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            setVoicePowerUI(data.running);
+          }
+        } catch (e) {
+          setVoicePowerUI(!voiceAgentRunning);
+        }
+      };
+    }
+
+    // Fetch initial voice agent state
+    fetch(API_BASE + '/voice/power', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }).then(r => r.json()).then(d => setVoicePowerUI(d.running)).catch(() => {});
+
+    // ============================================================
+    // DYNAMIC OVERLAY RESIZE
+    // ============================================================
+    const MIN_OVERLAY_HEIGHT = 98;
+    const MAX_OVERLAY_HEIGHT = 520;
+    let _lastResizeHeight = 0;
+
+    function requestResize(height) {
+      const clamped = Math.max(MIN_OVERLAY_HEIGHT, Math.min(Math.ceil(height), MAX_OVERLAY_HEIGHT));
+      // Only send if height actually changed (avoid unnecessary reflows)
+      if (clamped === _lastResizeHeight) return;
+      _lastResizeHeight = clamped;
+      if (IS_NATIVE && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.overlay) {
+        window.webkit.messageHandlers.overlay.postMessage({ action: 'resize', height: clamped });
+      }
+    }
+
+    function getContentHeight() {
+      const shell = $('shell');
+      if (!shell) return MAX_OVERLAY_HEIGHT;
+      let h = 0;
+      // Sum heights of direct children of .glass-shell
+      // (.glass-shell is position:fixed so scrollHeight = window height, not content)
+      for (const child of shell.children) {
+        const cs = getComputedStyle(child);
+        if (cs.display === 'none' || cs.position === 'absolute' || cs.position === 'fixed') continue;
+        if (child.id === 'bodyArea') {
+          // body-area uses flex:1, so its offsetHeight = remaining space, not content.
+          // Instead, sum its visible children's actual heights.
+          for (const sub of child.children) {
+            const ss = getComputedStyle(sub);
+            if (ss.display === 'none' || ss.position === 'absolute') continue;
+            // Use scrollHeight for panels that may have scrollable content
+            h += sub.scrollHeight || sub.offsetHeight;
+            h += parseFloat(ss.marginTop) || 0;
+            h += parseFloat(ss.marginBottom) || 0;
+          }
+        } else {
+          h += child.offsetHeight;
+          h += parseFloat(cs.marginTop) || 0;
+          h += parseFloat(cs.marginBottom) || 0;
+        }
+      }
+      // Add shell border + small padding
+      return h + 4;
+    }
+
+    let _resizeDebounce = null;
+    function updateOverlaySize() {
+      clearTimeout(_resizeDebounce);
+      _resizeDebounce = setTimeout(() => {
+        requestResize(getContentHeight());
+      }, 100);
+    }
+
+    function afterPanelToggle() {
+      if (IS_NATIVE) {
+        // Double-trigger: once immediately for fast feedback, once after transitions
+        setTimeout(updateOverlaySize, 50);
+        setTimeout(updateOverlaySize, 350);
+      }
+    }
+
+    // MutationObserver for DOM changes in body-area
+    const _bodyArea = $('bodyArea');
+    if (_bodyArea && IS_NATIVE) {
+      const _mo = new MutationObserver(updateOverlaySize);
+      _mo.observe(_bodyArea, { childList: true, subtree: true, attributes: true, characterData: true });
+    }
+
+    // Also observe class changes on shell (collapsed state, recording state)
+    const _shell = $('shell');
+    if (_shell && IS_NATIVE) {
+      const _shellMo = new MutationObserver(updateOverlaySize);
+      _shellMo.observe(_shell, { attributes: true, attributeFilter: ['class'] });
+    }
+
+    // Initial size adjustment on load
+    if (IS_NATIVE) {
+      setTimeout(updateOverlaySize, 300);
+      setTimeout(updateOverlaySize, 1000);
+    }
+
+    // Fetch initial mic state on load
+    fetch(API_BASE + '/voice/mic/status', {
+      headers: { 'Authorization': 'Bearer ' + TOKEN },
+    }).then(r => r.json()).then(d => setMicUI(d.muted)).catch(() => {});
+
+    // ============================================================
+    // MEETING NOTES
+    // ============================================================
+    function formatMeetTime(seconds) {
+      const m = Math.floor(seconds / 60);
+      const s = seconds % 60;
+      return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+    }
+
+    function startMeetingTimer() {
+      if (meetingTimerInterval) clearInterval(meetingTimerInterval);
+      meetingStartTime = Date.now();
+      meetingTimerInterval = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - meetingStartTime) / 1000);
+        $meetTimer.textContent = formatMeetTime(elapsed);
+      }, 1000);
+    }
+
+    function stopMeetingTimer() {
+      clearInterval(meetingTimerInterval);
+      meetingTimerInterval = null;
+    }
+
+    function renderMeetNotes(notes) {
+      if (!notes) return;
+      let html = '';
+      if (notes.topics && notes.topics.length) {
+        html += '<div class="meet-section"><div class="meet-section-title topics">Topics</div>';
+        notes.topics.forEach(t => html += '<div class="meet-item">' + esc(t) + '</div>');
+        html += '</div>';
+      }
+      if (notes.actionItems && notes.actionItems.length) {
+        html += '<div class="meet-section"><div class="meet-section-title actions">Action Items</div>';
+        notes.actionItems.forEach(a => html += '<div class="meet-item action">' + esc(a) + '</div>');
+        html += '</div>';
+      }
+      if (notes.decisions && notes.decisions.length) {
+        html += '<div class="meet-section"><div class="meet-section-title decisions">Decisions</div>';
+        notes.decisions.forEach(d => html += '<div class="meet-item">' + esc(d) + '</div>');
+        html += '</div>';
+      }
+      if (notes.keyPoints && notes.keyPoints.length) {
+        html += '<div class="meet-section"><div class="meet-section-title keypoints">Key Points</div>';
+        notes.keyPoints.forEach(k => html += '<div class="meet-item">' + esc(k) + '</div>');
+        html += '</div>';
+      }
+      $meetNotes.innerHTML = html;
+    }
+
+    // Simple markdown to HTML for summary
+    function renderMarkdown(md) {
+      return md
+        .replace(/^### (.+)$/gm, '<h3>$1</h3>')
+        .replace(/^## (.+)$/gm, '<h2>$1</h2>')
+        .replace(/^# (.+)$/gm, '<h1>$1</h1>')
+        .replace(/^- (.+)$/gm, '<div class="meet-item">$1</div>')
+        .replace(/\n/g, '<br>');
+    }
+
+    // ============================================================
+    // MEETING PROXY — AI speaks in meetings
+    // ============================================================
+    async function toggleProxy() {
+      if (proxyActive) {
+        // If Notes is also active, end the whole session together
+        if (meetingActive) {
+          await endMeetingSession();
+          return;
+        }
+
+        // Proxy-only stop — show end card
+        $btnProxy.classList.remove('proxy-active');
+        $proxyStatus.textContent = 'Stopping...';
+
+        try {
+          const res = await fetch(API_BASE + '/mproxy/stop', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+          });
+          if (res.ok) {
+            const data = await res.json();
+            const proxyDuration = data.duration || 0;
+            proxyActive = false;
+            proxyMuted = false;
+            proxyHasPending = false;
+            proxyAutoPilot = false;
+            $btnProxy.classList.remove('proxy-active', 'proxy-muted');
+            $btnProxyMute.textContent = 'Mute';
+            $btnProxyMute.classList.remove('muted');
+            $btnProxyGenerate.disabled = true;
+            $btnAutopilot.textContent = 'Auto: OFF';
+            $btnAutopilot.classList.remove('active');
+
+            // Show meeting-end card for proxy-only session
+            showMeetEndCard(null, proxyDuration, data.responseCount + ' AI responses sent during this session.', '');
+          }
+        } catch (e) {
+          $proxyStatus.textContent = 'Error stopping';
+          console.error('Proxy stop error:', e);
+        }
+      } else {
+        // Start proxy — show context selector first
+        await showContextSelectorForProxy();
+      }
+    }
+
+    // Show context selector, then start proxy with chosen context
+    async function showContextSelectorForProxy() {
+      _ctxFlowType = 'proxy';
+      $meetEndCard.classList.remove('vis');
+      $meetingPanel.classList.remove('vis');
+      $proxyPanel.classList.remove('vis');
+      selectedContextIds = [];
+      _ctxSearchQuery = '';
+      _ctxDateRange = 'all';
+      _ctxContentResults = null;
+      if ($ctxSearch) $ctxSearch.value = '';
+      if ($ctxSearchStatus) $ctxSearchStatus.textContent = '';
+      resetCtxDateChips();
+
+      _allCtxMeetings = await loadMeetingListForContext();
+
+      if (_allCtxMeetings.length === 0) {
+        await startProxyWithContext([]);
+        return;
+      }
+
+      $btnCtxStart.style.display = '';
+      $btnCtxSkip.textContent = 'Start Without Context';
+      $btnCtxStart.textContent = 'Start with Selected';
+
+      renderFilteredCtxList();
+
+      $btnCtxSkip.onclick = () => startProxyWithContext([]);
+      $btnCtxStart.onclick = () => startProxyWithContext(selectedContextIds);
+
+      $ctxPanel.classList.add('vis');
+      afterPanelToggle();
+      updateNativeSize();
+    }
+
+    async function startProxyWithContext(contextIds) {
+      $ctxPanel.classList.remove('vis');
+      try {
+        const body = {
+          autoPilot: proxyAutoPilot,
+          instructions: ($proxyInstructions && $proxyInstructions.value.trim()) || undefined,
+          language: getWhisperLang(),
+          languages: selectedLangs,
+        };
+        if (contextIds && contextIds.length > 0) body.contextMeetingIds = contextIds;
+
+        const res = await fetch(API_BASE + '/mproxy/start', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          proxyActive = true;
+          proxyMuted = false;
+          proxyHasPending = false;
+          $btnProxy.classList.add('proxy-active');
+          $btnProxy.classList.remove('proxy-muted');
+          $proxyPanel.classList.add('vis'); afterPanelToggle();
+          $proxyStatus.textContent = data.blackhole ? 'Proxy Active (BlackHole)' : 'Proxy Active (Speakers)';
+          $proxyStatus.className = 'proxy-status';
+          $proxyContext.innerHTML = '';
+          $proxyResponseCard.classList.remove('vis');
+          $btnProxyGenerate.disabled = false;
+          $btnProxyMute.textContent = 'Mute';
+          $btnProxyMute.classList.remove('muted');
+          updateNativeSize();
+        } else {
+          const err = await res.json();
+          console.error('Proxy start error:', err);
+        }
+      } catch (e) {
+        console.error('Proxy start error:', e);
+      }
+    }
+
+    $btnProxy.onclick = toggleProxy;
+
+    // Send instructions to server when changed
+    let _instructDebounce = null;
+    if ($proxyInstructions) {
+      $proxyInstructions.addEventListener('input', () => {
+        clearTimeout(_instructDebounce);
+        _instructDebounce = setTimeout(async () => {
+          try {
+            await fetch(API_BASE + '/mproxy/instruct', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+              body: JSON.stringify({ instructions: $proxyInstructions.value }),
+            });
+          } catch (e) { console.warn('[Proxy] instruct error', e); }
+        }, 800);
+      });
+    }
+
+    // Toggle auto-pilot
+    $btnAutopilot.onclick = async () => {
+      proxyAutoPilot = !proxyAutoPilot;
+      $btnAutopilot.textContent = 'Auto: ' + (proxyAutoPilot ? 'ON' : 'OFF');
+      $btnAutopilot.classList.toggle('active', proxyAutoPilot);
+      if (proxyActive) {
+        await fetch(API_BASE + '/mproxy/autopilot', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enable: proxyAutoPilot }),
+        });
+      }
+    };
+
+    // Mute/unmute
+    $btnProxyMute.onclick = async () => {
+      if (!proxyActive) return;
+      const res = await fetch(API_BASE + '/mproxy/mute', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        proxyMuted = data.muted;
+        $btnProxyMute.textContent = proxyMuted ? 'Unmute' : 'Mute';
+        $btnProxyMute.classList.toggle('muted', proxyMuted);
+        $btnProxy.classList.toggle('proxy-muted', proxyMuted);
+        $proxyStatus.textContent = proxyMuted ? 'Muted' : 'Proxy Active';
+        $proxyStatus.className = proxyMuted ? 'proxy-status muted' : 'proxy-status';
+      }
+    };
+
+    // Generate response (manual)
+    $btnProxyGenerate.onclick = async () => {
+      if (!proxyActive || proxyMuted) return;
+      $btnProxyGenerate.disabled = true;
+      $proxyStatus.textContent = 'Generating...';
+      $proxyStatus.className = 'proxy-status generating';
+
+      try {
+        const res = await fetch(API_BASE + '/mproxy/respond', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          proxyHasPending = true;
+          $proxyResponseLabel.textContent = 'Pending Response';
+          $proxyResponseLabel.className = 'proxy-response-label';
+          $proxyResponseText.textContent = data.text;
+          $proxyResponseCard.classList.add('vis');
+          $proxyActions.style.display = 'flex';
+          $proxyStatus.textContent = 'Review Response';
+          $proxyStatus.className = 'proxy-status';
+          $btnProxyGenerate.disabled = false;
+          updateNativeSize();
+        }
+      } catch (e) {
+        console.error('Proxy generate error:', e);
+        $proxyStatus.textContent = 'Error generating';
+        $btnProxyGenerate.disabled = false;
+      }
+    };
+
+    // Send approved response
+    $btnProxySend.onclick = async () => {
+      if (!proxyActive || !proxyHasPending) return;
+      $proxyStatus.textContent = 'Speaking...';
+      $proxyStatus.className = 'proxy-status generating';
+      $proxyActions.style.display = 'none';
+
+      try {
+        const res = await fetch(API_BASE + '/mproxy/send', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+        });
+        if (res.ok) {
+          proxyHasPending = false;
+          $proxyResponseLabel.textContent = 'Sent';
+          $proxyResponseLabel.className = 'proxy-response-label sent';
+          $proxyResponseCard.classList.add('sent');
+          $proxyStatus.textContent = 'Proxy Active';
+          $proxyStatus.className = 'proxy-status';
+          setTimeout(() => {
+            $proxyResponseCard.classList.remove('vis', 'sent');
+            updateNativeSize();
+          }, 3000);
+        }
+      } catch (e) {
+        console.error('Proxy send error:', e);
+        $proxyStatus.textContent = 'Send failed';
+      }
+    };
+
+    // Cancel pending response
+    $btnProxyCancel.onclick = async () => {
+      if (!proxyActive) return;
+      proxyHasPending = false;
+      $proxyResponseCard.classList.remove('vis');
+      $proxyStatus.textContent = 'Proxy Active';
+      $proxyStatus.className = 'proxy-status';
+      updateNativeSize();
+
+      await fetch(API_BASE + '/mproxy/cancel', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+      });
+    };
+
+    // Check proxy status on load
+    fetch(API_BASE + '/mproxy/status', {
+      headers: { 'Authorization': 'Bearer ' + TOKEN },
+    }).then(r => r.json()).then(d => {
+      if (d.active) {
+        proxyActive = true;
+        proxyMuted = d.muted || false;
+        proxyAutoPilot = d.autoPilot || false;
+        $btnProxy.classList.add('proxy-active');
+        $proxyPanel.classList.add('vis'); afterPanelToggle();
+        $proxyStatus.textContent = proxyMuted ? 'Muted' : 'Proxy Active';
+        $proxyStatus.className = proxyMuted ? 'proxy-status muted' : 'proxy-status';
+        $btnProxyMute.textContent = proxyMuted ? 'Unmute' : 'Mute';
+        $btnProxyMute.classList.toggle('muted', proxyMuted);
+        $btnAutopilot.textContent = 'Auto: ' + (proxyAutoPilot ? 'ON' : 'OFF');
+        $btnAutopilot.classList.toggle('active', proxyAutoPilot);
+        $btnProxyGenerate.disabled = false;
+        if (d.pendingResponse) {
+          proxyHasPending = true;
+          $proxyResponseLabel.textContent = 'Pending Response';
+          $proxyResponseText.textContent = d.pendingResponse;
+          $proxyResponseCard.classList.add('vis');
+          $proxyActions.style.display = 'flex';
+        }
+        updateNativeSize();
+      }
+    }).catch(() => {});
+
+    // ============================================================
+    // MEETING END CARD — save/rename/discard flow
+    // ============================================================
+    function showMeetEndCard(meetingId, duration, summary, title) {
+      lastMeetingId = meetingId;
+      lastMeetingDuration = duration || 0;
+
+      // Hide other panels
+      $meetingPanel.classList.remove('vis');
+      $proxyPanel.classList.remove('vis');
+
+      const isProxyOnly = !meetingId;
+
+      // Populate the end card
+      $meetEndBannerTitle.textContent = isProxyOnly ? 'Proxy Session Complete' : 'Meeting Complete';
+      $meetEndDuration.textContent = formatMeetTime(lastMeetingDuration);
+      $meetEndTitle.value = title || 'Meeting ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      $meetEndSummary.textContent = summary ? summary.slice(0, 300) : '';
+      $meetEndStatus.textContent = '';
+      $meetEndStatus.className = 'meet-end-status';
+
+      if (isProxyOnly) {
+        // Proxy-only: no notes to save/discard — just show dismiss
+        $meetEndField.style.display = 'none';
+        $meetEndActions.style.display = 'none';
+        $btnNewMeeting.style.display = 'block';
+      } else {
+        // Meeting with notes: show save/discard actions
+        $meetEndField.style.display = '';
+        $meetEndActions.style.display = 'flex';
+        $btnNewMeeting.style.display = 'none';
+      }
+
+      $meetEndCard.classList.add('vis');
+      afterPanelToggle();
+      updateNativeSize();
+    }
+
+    $btnMeetSave.onclick = async () => {
+      if (!lastMeetingId) return;
+      const title = $meetEndTitle.value.trim() || 'Untitled Meeting';
+      $meetEndStatus.textContent = 'Saving...';
+      $meetEndStatus.className = 'meet-end-status';
+      try {
+        await fetch(API_BASE + '/meeting/' + lastMeetingId + '/rename', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title }),
+        });
+        $meetEndStatus.textContent = 'Saved as "' + title + '"';
+        $meetEndStatus.className = 'meet-end-status saved';
+      } catch (e) {
+        $meetEndStatus.textContent = 'Saved (rename failed)';
+        $meetEndStatus.className = 'meet-end-status saved';
+      }
+      $meetEndActions.style.display = 'none';
+      $btnNewMeeting.style.display = 'block';
+      updateNativeSize();
+    };
+
+    $btnMeetDiscard.onclick = async () => {
+      if (!lastMeetingId) {
+        // Proxy-only session — no notes to delete, just dismiss
+        $meetEndActions.style.display = 'none';
+        $btnNewMeeting.style.display = 'block';
+        $meetEndStatus.textContent = 'Session dismissed';
+        $meetEndStatus.className = 'meet-end-status deleted';
+        updateNativeSize();
+        return;
+      }
+      $meetEndStatus.textContent = 'Deleting...';
+      $meetEndStatus.className = 'meet-end-status';
+      try {
+        await fetch(API_BASE + '/meeting/' + lastMeetingId, {
+          method: 'DELETE',
+          headers: { 'Authorization': 'Bearer ' + TOKEN },
+        });
+        $meetEndStatus.textContent = 'Meeting notes discarded';
+        $meetEndStatus.className = 'meet-end-status deleted';
+      } catch (e) {
+        $meetEndStatus.textContent = 'Delete failed';
+        $meetEndStatus.className = 'meet-end-status deleted';
+      }
+      $meetEndActions.style.display = 'none';
+      $btnNewMeeting.style.display = 'block';
+      updateNativeSize();
+    };
+
+    $btnNewMeeting.onclick = () => {
+      // Reset everything for a fresh meeting
+      lastMeetingId = null;
+      lastMeetingDuration = 0;
+      $meetEndCard.classList.remove('vis');
+      $meetingPanel.classList.remove('vis');
+      $proxyPanel.classList.remove('vis');
+      $meetTranscript.innerHTML = '';
+      $meetNotes.innerHTML = '';
+      $meetSummary.innerHTML = '';
+      $meetSummary.classList.remove('vis');
+      $meetStatus.textContent = 'Recording';
+      $meetStatus.className = 'meet-status';
+      $meetTimer.textContent = '00:00';
+      $proxyContext.innerHTML = '';
+      $proxyResponseCard.classList.remove('vis');
+      $proxyResponseText.textContent = '';
+      proxyHasPending = false;
+      setStatus('Ready');
+      afterPanelToggle();
+      updateNativeSize();
+    };
+
+    // End the entire meeting session (stops both Notes and Proxy)
+    async function endMeetingSession() {
+      let meetingId = null;
+      let duration = 0;
+      let summary = '';
+      let title = '';
+
+      // Stop Notes if active
+      if (meetingActive) {
+        $btnMeet.classList.remove('rec-active');
+        $meetStatus.textContent = 'Stopping...';
+        $meetStatus.className = 'meet-status processing';
+        stopMeetingTimer();
+        try {
+          const res = await fetch(API_BASE + '/meeting/stop', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+          });
+          if (res.ok) {
+            const data = await res.json();
+            meetingActive = false;
+            activeMeetingId = null;
+            meetingId = data.meetingId;
+            duration = data.duration || 0;
+            summary = data.summary || '';
+            title = data.title || '';
+          }
+        } catch (e) {
+          console.error('Meeting stop error:', e);
+        }
+      }
+
+      // Stop Proxy if active
+      if (proxyActive) {
+        try {
+          await fetch(API_BASE + '/mproxy/stop', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+          });
+          proxyActive = false;
+          proxyMuted = false;
+          proxyHasPending = false;
+          proxyAutoPilot = false;
+          $btnProxy.classList.remove('proxy-active', 'proxy-muted');
+          if (!meetingId) {
+            // Proxy-only session — use proxy duration
+            duration = lastMeetingDuration || Math.floor((Date.now() - meetingStartTime) / 1000);
+          }
+        } catch (e) {
+          console.error('Proxy stop error:', e);
+        }
+      }
+
+      // Show the meeting-end card
+      if (meetingId || duration > 0) {
+        showMeetEndCard(meetingId, duration, summary, title);
+      } else {
+        // Nothing was running — just reset
+        $btnNewMeeting.onclick();
+      }
+    }
+
+    // ============================================================
+    // CONTEXT SELECTOR — pick previous meetings for context
+    // ============================================================
+    async function loadMeetingListForContext() {
+      try {
+        const res = await fetch(API_BASE + '/meeting/list', {
+          headers: { 'Authorization': 'Bearer ' + TOKEN },
+        });
+        if (!res.ok) return [];
+        const data = await res.json();
+        return (data.meetings || []).filter(m => m.status === 'done' && m.hasSummary);
+      } catch (e) { return []; }
+    }
+
+    function formatCtxDate(ts) {
+      const d = new Date(ts);
+      const now = new Date();
+      const diff = now - d;
+      if (diff < 86400000) return 'Today';
+      if (diff < 172800000) return 'Yesterday';
+      return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    }
+
+    function formatCtxDuration(sec) {
+      const m = Math.floor(sec / 60);
+      if (m < 1) return '<1 min';
+      if (m < 60) return m + ' min';
+      return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+    }
+
+    function resetCtxDateChips() {
+      document.querySelectorAll('.ctx-chip').forEach(c => c.classList.remove('active'));
+      const chipAll = document.querySelector('.ctx-chip[data-range="all"]');
+      if (chipAll) chipAll.classList.add('active');
+    }
+
+    function getFilteredMeetings() {
+      let list = _allCtxMeetings.slice();
+      // Date filter
+      if (_ctxDateRange !== 'all') {
+        const days = parseInt(_ctxDateRange);
+        const cutoff = Date.now() - (days * 24 * 60 * 60 * 1000);
+        list = list.filter(m => m.startTime >= cutoff);
+      }
+      // Title search (client-side, instant)
+      if (_ctxSearchQuery) {
+        const q = _ctxSearchQuery.toLowerCase();
+        // If we have backend content results, merge them
+        if (_ctxContentResults) {
+          const contentIds = new Set(_ctxContentResults.map(r => r.id));
+          list = list.filter(m => m.title.toLowerCase().includes(q) || contentIds.has(m.id));
+        } else {
+          list = list.filter(m => m.title.toLowerCase().includes(q));
+        }
+      }
+      return list;
+    }
+
+    function renderFilteredCtxList() {
+      const filtered = getFilteredMeetings();
+      $ctxList.innerHTML = '';
+
+      if (filtered.length === 0) {
+        $ctxList.innerHTML = '<div class="ctx-empty">No meetings match your filters</div>';
+        $btnCtxStart.style.display = 'none';
+        updateNativeSize();
+        return;
+      }
+      $btnCtxStart.style.display = '';
+
+      // Build a snippet map from content search results
+      const snippetMap = {};
+      if (_ctxContentResults) {
+        for (const r of _ctxContentResults) snippetMap[r.id] = r.snippet;
+      }
+
+      for (const m of filtered.slice(0, 15)) {
+        const el = document.createElement('div');
+        el.className = 'ctx-item' + (selectedContextIds.includes(m.id) ? ' selected' : '');
+        el.dataset.id = m.id;
+        const topics = m.topicCount ? m.topicCount + ' topics' : '';
+        const actions = m.actionCount ? m.actionCount + ' actions' : '';
+        const details = [topics, actions].filter(Boolean).join(', ') || 'No structured notes';
+        const snippet = snippetMap[m.id] ? `<div class="ctx-item-meta" style="color:var(--label-secondary);font-style:italic;margin-top:2px">${esc(snippetMap[m.id])}</div>` : '';
+        el.innerHTML = `<div class="ctx-item-check">&#10003;</div>
+          <div class="ctx-item-info">
+            <div class="ctx-item-title">${esc(m.title)}</div>
+            <div class="ctx-item-meta">${formatCtxDate(m.startTime)} &middot; ${formatCtxDuration(m.duration)} &middot; ${details}</div>
+            ${snippet}
+          </div>`;
+        el.onclick = () => {
+          el.classList.toggle('selected');
+          const idx = selectedContextIds.indexOf(m.id);
+          if (idx >= 0) selectedContextIds.splice(idx, 1);
+          else selectedContextIds.push(m.id);
+          $btnCtxStart.textContent = selectedContextIds.length
+            ? 'Start with ' + selectedContextIds.length + ' Selected'
+            : 'Start with Selected';
+        };
+        $ctxList.appendChild(el);
+      }
+
+      // Status text
+      if ($ctxSearchStatus) {
+        if (_ctxSearchQuery) {
+          $ctxSearchStatus.textContent = filtered.length + ' meeting' + (filtered.length !== 1 ? 's' : '') + ' found';
+        } else if (_ctxDateRange !== 'all') {
+          $ctxSearchStatus.textContent = filtered.length + ' meeting' + (filtered.length !== 1 ? 's' : '') + ' in last ' + _ctxDateRange + ' days';
+        } else {
+          $ctxSearchStatus.textContent = '';
+        }
+      }
+      updateNativeSize();
+    }
+
+    // Search input handler
+    if ($ctxSearch) {
+      $ctxSearch.addEventListener('input', () => {
+        clearTimeout(_ctxSearchDebounce);
+        const q = $ctxSearch.value.trim();
+        _ctxSearchQuery = q;
+        _ctxContentResults = null;
+
+        // Instant title filter
+        renderFilteredCtxList();
+
+        // Debounced content search (backend)
+        if (q.length >= 2) {
+          if ($ctxSearchStatus) $ctxSearchStatus.textContent = 'Searching content...';
+          _ctxSearchDebounce = setTimeout(async () => {
+            try {
+              const res = await fetch(API_BASE + '/meeting/search?q=' + encodeURIComponent(q), {
+                headers: { 'Authorization': 'Bearer ' + TOKEN },
+              });
+              if (res.ok) {
+                const data = await res.json();
+                _ctxContentResults = data.results || [];
+                renderFilteredCtxList();
+              }
+            } catch (e) {}
+          }, 400);
+        }
+      });
+    }
+
+    // Date chip click handlers
+    document.querySelectorAll('.ctx-chip').forEach(chip => {
+      chip.addEventListener('click', () => {
+        document.querySelectorAll('.ctx-chip').forEach(c => c.classList.remove('active'));
+        chip.classList.add('active');
+        _ctxDateRange = chip.dataset.range;
+        renderFilteredCtxList();
+      });
+    });
+
+    async function showContextSelector() {
+      _ctxFlowType = 'meeting';
+      $meetEndCard.classList.remove('vis');
+      $meetingPanel.classList.remove('vis');
+      $proxyPanel.classList.remove('vis');
+      selectedContextIds = [];
+      _ctxSearchQuery = '';
+      _ctxDateRange = 'all';
+      _ctxContentResults = null;
+      if ($ctxSearch) $ctxSearch.value = '';
+      if ($ctxSearchStatus) $ctxSearchStatus.textContent = '';
+      resetCtxDateChips();
+
+      _allCtxMeetings = await loadMeetingListForContext();
+
+      if (_allCtxMeetings.length === 0) {
+        $ctxList.innerHTML = '<div class="ctx-empty">No previous meetings with notes found</div>';
+        $btnCtxStart.style.display = 'none';
+        $btnCtxSkip.textContent = 'Start Meeting';
+      } else {
+        $btnCtxStart.style.display = '';
+        $btnCtxSkip.textContent = 'Start Without Context';
+        renderFilteredCtxList();
+      }
+
+      $btnCtxSkip.onclick = () => startMeetingWithContext([]);
+      $btnCtxStart.onclick = () => startMeetingWithContext(selectedContextIds);
+
+      $ctxPanel.classList.add('vis');
+      afterPanelToggle();
+      updateNativeSize();
+    }
+
+    async function startMeetingWithContext(contextIds) {
+      $ctxPanel.classList.remove('vis');
+      try {
+        const body = { language: getWhisperLang(), languages: selectedLangs };
+        if (contextIds && contextIds.length > 0) body.contextMeetingIds = contextIds;
+        const title = $meetTitleInput ? $meetTitleInput.value.trim() : '';
+        if (title) body.title = title;
+
+        const res = await fetch(API_BASE + '/meeting/start', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          activeMeetingId = data.meetingId;
+          meetingActive = true;
+          $btnMeet.classList.add('rec-active');
+          $meetingPanel.classList.add('vis'); afterPanelToggle();
+          $meetStatus.textContent = 'Recording';
+          $meetStatus.className = 'meet-status';
+          $meetTimer.textContent = '00:00';
+          if ($meetTitleInput) $meetTitleInput.value = data.title || '';
+          $meetTranscript.innerHTML = '';
+          $meetNotes.innerHTML = '';
+          $meetSummary.innerHTML = '';
+          $meetSummary.classList.remove('vis');
+          startMeetingTimer();
+          updateNativeSize();
+        } else {
+          const err = await res.json();
+          console.error('Meeting start error:', err);
+        }
+      } catch (e) {
+        console.error('Meeting start error:', e);
+      }
+    }
+
+    $btnCtxSkip.onclick = () => startMeetingWithContext([]);
+    $btnCtxStart.onclick = () => startMeetingWithContext(selectedContextIds);
+
+    // ============================================================
+    // MEETING TITLE RENAME (live, during recording)
+    // ============================================================
+    let _titleRenameDebounce = null;
+    if ($meetTitleInput) {
+      $meetTitleInput.addEventListener('input', () => {
+        clearTimeout(_titleRenameDebounce);
+        _titleRenameDebounce = setTimeout(async () => {
+          if (!activeMeetingId) return;
+          const title = $meetTitleInput.value.trim();
+          if (!title) return;
+          try {
+            await fetch(API_BASE + '/meeting/title', {
+              method: 'POST',
+              headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ title }),
+            });
+          } catch (e) {}
+        }, 800);
+      });
+    }
+
+    async function toggleMeeting() {
+      if (meetingActive) {
+        // Stop meeting — trigger end session flow
+        await endMeetingSession();
+      } else {
+        // Show context selector before starting
+        await showContextSelector();
+      }
+    }
+
+    $btnMeet.onclick = toggleMeeting;
+
+    // Check meeting status on load
+    fetch(API_BASE + '/meeting/status', {
+      headers: { 'Authorization': 'Bearer ' + TOKEN },
+    }).then(r => r.json()).then(d => {
+      if (d.recording) {
+        meetingActive = true;
+        $btnMeet.classList.add('rec-active');
+        $meetingPanel.classList.add('vis'); afterPanelToggle();
+        $meetStatus.textContent = 'Recording';
+        meetingStartTime = Date.now() - (d.duration * 1000);
+        startMeetingTimer();
+        if (d.transcript) {
+          const lines = d.transcript.split('\n').filter(Boolean);
+          $meetTranscript.innerHTML = lines.map(l => '<div class="mt-line">' + esc(l) + '</div>').join('');
+          $meetTranscript.scrollTop = $meetTranscript.scrollHeight;
+        }
+        if (d.notes) renderMeetNotes(d.notes);
+        updateNativeSize();
+      }
+    }).catch(() => {});
+
+        // ============================================================
+    // STATE
+    // ============================================================
+    function setOrb(state) {
+      currentOrbState = state || '';
+      $orb.className = 'orb ' + currentOrbState;
+      $tabOrb.className = 'tab-orb ' + currentOrbState;
+    }
+
+    function setStatus(text) {
+      $statusText.textContent = text;
+    }
+
+    function setConnected(val) {
+      connected = val;
+      $dcBar.className = 'dc-bar' + (val ? '' : ' vis');
+      if (val) {
+        setOrb('listening');
+        setStatus('Ready');
+      }
+    }
+
+    // Schedule an auto-reset to idle after a delay.
+    // Prevents overlay from getting stuck in done/error/saved states.
+    let autoIdleTimer = null;
+    function scheduleIdleReset(ms) {
+      clearTimeout(autoIdleTimer);
+      autoIdleTimer = setTimeout(() => resetIdle(), ms || 8000);
+    }
+
+    // Reset to clean idle: header only, no cards, no placeholders.
+    // (E) No static text — overlay is a passive display, not a listener.
+    function resetIdle() {
+      clearTimeout(autoIdleTimer);
+      clearTimeout(idleResetTimer);
+      stepCount = 0;
+      macroRecordingSteps = 0;
+      setOrb('listening');
+      setStatus('Ready');
+      $tabLabel.textContent = 'Hey Capy';
+
+      // Clear recording state if active
+      $shell.classList.remove('recording');
+      $recSteps.textContent = '0 steps';
+      syncRecButton();
+
+      // Clear replay progress bar
+      $replayBar.className = 'replay-bar';
+      $replayFill.style.width = '0%';
+
+      // meetingPanel reset — keep visible if meeting is active
+      if (!meetingActive) {
+        $meetingPanel.classList.remove('vis'); afterPanelToggle();
+        $meetSummary.classList.remove('vis');
+      }
+
+      // Voice power state
+        if (msg.type === 'voice_power') {
+          setVoicePowerUI(msg.running);
+        }
+        // proxyPanel reset — keep visible if proxy is active
+      if (!proxyActive) {
+        $proxyPanel.classList.remove('vis'); afterPanelToggle();
+        $proxyResponseCard.classList.remove('vis');
+      }
+
+      // Hide all content cards — return to header-only idle state
+      $transcriptCard.className = 'gcard';
+      $transcriptBody.innerHTML = '';
+      $cmdPill.className = 'cmd-pill';
+      $cmdPill.textContent = '';
+      $stepsWrap.className = 'steps-wrap';
+      $stepsList.innerHTML = '';
+      $stepsSpinner.style.display = '';
+      $stepsSpinner.textContent = 'Processing...';
+      $resultWrap.className = 'result-wrap';
+      updateNativeSize();
+    }
+
+    // ============================================================
+    // MESSAGE HANDLER
+    // ============================================================
+    // (D) Event types match server's emitOverlayEvent() and capy-voice.js emitOverlay():
+    //   heartbeat, state, transcript, wake, command_start, step, done, error, idle
+    function handleMessage(msg) {
+      if (!msg || !msg.type) return;
+      if (!connected) setConnected(true);
+
+      // Cancel any pending idle-reset timer when new activity arrives
+      clearTimeout(idleResetTimer);
+
+      // (D) Browser mode only: heartbeat disconnect detection.
+      // BroadcastChannel pings every 10s (voice.html L966). 15s timeout > 10s interval.
+      // Native SSE mode: connection state handled by EventSource onopen/onerror. No timer.
+      if (!IS_NATIVE) {
+        clearTimeout(heartbeatTimer);
+        heartbeatTimer = setTimeout(() => setConnected(false), 15000);
+      }
+
+      switch (msg.type) {
+        case 'heartbeat':
+          setConnected(true);
+          if (msg.state) setOrb(msg.state);
+          // Sync mic mute state from heartbeat
+          if (typeof msg.micMuted === 'boolean') setMicUI(msg.micMuted);
+          break;
+
+        case 'mic_muted':
+          setMicUI(true);
+          break;
+
+        case 'mic_unmuted':
+          setMicUI(false);
+          break;
+
+        case 'state':
+          setOrb(msg.state);
+          if (msg.state === 'listening') setStatus('Ready');
+          break;
+
+        case 'transcript':
+          // Show transcript card with content
+          $transcriptCard.className = 'gcard vis active';
+          if (msg.interim) $transcriptBody.innerHTML = '<span class="interim">' + esc(msg.interim) + '</span>';
+          if (msg.final) $transcriptBody.innerHTML = '<span class="final">' + esc(msg.final) + '</span>';
+          $tabLabel.textContent = msg.interim || msg.final || 'Hearing...';
+          updateNativeSize();
+          break;
+
+        case 'wake':
+          setOrb('activated');
+          setStatus('Wake word detected');
+          $transcriptCard.className = 'gcard vis active';
+          $transcriptBody.innerHTML = msg.command
+            ? '<span class="final">' + esc(msg.command) + '</span>'
+            : '<span class="interim">Listening for command...</span>';
+          $tabLabel.textContent = 'Activated';
+          updateNativeSize();
+          break;
+
+        case 'command_start':
+          stepCount = 0;
+          setOrb('processing');
+          setStatus(msg.conversational ? 'Thinking...' : 'Executing...');
+
+          $cmdPill.className = 'cmd-pill vis';
+          $cmdPill.textContent = msg.command || '';
+
+          $stepsList.innerHTML = '';
+          $stepsWrap.className = 'steps-wrap vis';
+          $stepsSpinner.style.display = '';
+          $stepsSpinner.textContent = msg.conversational ? 'Generating response...' : 'Processing...';
+
+          // Hide result from previous run
+          $resultWrap.className = 'result-wrap';
+
+          $tabLabel.textContent = msg.conversational ? 'Thinking...' : 'Working...';
+          updateNativeSize();
+          break;
+
+        case 'step': {
+          stepCount++;
+          $stepsSpinner.style.display = 'none';
+          const row = document.createElement('div');
+          row.className = 'srow';
+          const tool = msg.tool || msg.action || 'thinking';
+          const desc = msg.description || msg.input || '';
+          // (C) 100 chars ~ 3 lines at ~30 chars/line in ~340px panel. Readable without overflow.
+          row.innerHTML =
+            '<span class="sbadge">' + stepCount + '</span>' +
+            '<span><span class="stool">' + esc(tool) + '</span>' +
+            (desc ? '<span class="sdesc">' + esc(String(desc).slice(0,100)) + '</span>' : '') +
+            '</span>';
+          $stepsList.appendChild(row);
+          $stepsList.scrollTop = $stepsList.scrollHeight;
+          setStatus('Step ' + stepCount + ': ' + tool);
+          $tabLabel.textContent = 'Step ' + stepCount;
+          updateNativeSize();
+          break;
+        }
+
+        case 'speaking':
+          // TTS is about to start playing — now show the result card
+          setOrb('speaking');
+          setStatus(msg.conversational ? '' : 'Speaking...');
+          if (msg.text) {
+            $resultWrap.className = 'result-wrap vis';
+            $resultBox.className = 'result-box ok';
+            $resultLabel.textContent = msg.conversational ? 'Capy says' : 'Result';
+            $resultText.textContent = msg.text.slice(0, 300);
+            // Hide steps/spinner since we have the result
+            $stepsWrap.className = 'steps-wrap';
+          }
+          $tabLabel.textContent = 'Speaking...';
+          updateNativeSize();
+          break;
+
+        case 'done':
+          if (msg.success) {
+            // If no separate 'speaking' event was sent, show result now
+            if (msg.finalText && !$resultWrap.classList.contains('vis')) {
+              setOrb('speaking');
+              setStatus(msg.conversational ? '' : 'Done');
+              $resultWrap.className = 'result-wrap vis';
+              $resultBox.className = 'result-box ok';
+              $resultLabel.textContent = msg.conversational ? 'Capy says' : 'Result';
+              $resultText.textContent = msg.finalText.slice(0, 300);
+            }
+            setStatus('Done');
+            $tabLabel.textContent = 'Done';
+          } else {
+            setOrb('error');
+            setStatus(msg.error || 'Incomplete');
+            $resultWrap.className = 'result-wrap vis';
+            $resultBox.className = 'result-box err';
+            $resultLabel.textContent = 'Error';
+            $resultText.textContent = msg.error || msg.finalText || 'Task did not complete';
+            $tabLabel.textContent = 'Error';
+          }
+          updateNativeSize();
+          // Auto-reset to idle after 8s so overlay doesn't get stuck
+          scheduleIdleReset(8000);
+          break;
+
+        case 'error':
+          setOrb('error');
+          setStatus(msg.error || 'Error');
+          $resultWrap.className = 'result-wrap vis';
+          $resultBox.className = 'result-box err';
+          $resultLabel.textContent = 'Error';
+          $resultText.textContent = msg.error || 'An error occurred';
+          $tabLabel.textContent = 'Error';
+          updateNativeSize();
+          // Auto-reset to idle after 8s so overlay doesn't get stuck
+          scheduleIdleReset(8000);
+          break;
+
+        case 'live_transcript':
+          // Real-time word-by-word transcription from SFSpeechRecognizer
+          $transcriptCard.className = 'gcard vis active';
+          if (msg.interim) {
+            $transcriptBody.innerHTML =
+              '<span class="interim">' + esc(msg.text) + '</span>' +
+              '<span class="cursor"></span>';
+          } else {
+            // Final - remove cursor, show solid text
+            $transcriptBody.innerHTML = '<span class="final">' + esc(msg.text) + '</span>';
+          }
+          $tabLabel.textContent = msg.text ? msg.text.slice(-30) : 'Listening...';
+          updateNativeSize();
+          break;
+
+        // ---- Macro Recording Events ----
+        case 'macro_recording': {
+          // Recording started — show recording UI, start CGEvent tap in Swift
+          macroRecordingSteps = 0;
+          $shell.classList.add('recording');
+          $recSteps.textContent = '0 steps';
+          setOrb('processing');
+          setStatus('Recording macro...');
+          $tabLabel.textContent = 'Recording';
+
+          // Forward to Swift to start CGEvent tap
+          nativePost({
+            action: 'startRecording',
+            token: TOKEN,
+            host: location.host,
+          });
+
+          // Clear previous content and show steps area
+          $transcriptCard.className = 'gcard';
+          $cmdPill.className = 'cmd-pill';
+          $resultWrap.className = 'result-wrap';
+          $stepsList.innerHTML = '';
+          $stepsWrap.className = 'steps-wrap vis';
+          $stepsSpinner.style.display = '';
+          $stepsSpinner.textContent = 'Waiting for actions...';
+
+          syncRecButton();
+          updateNativeSize();
+          break;
+        }
+
+        case 'recording_step': {
+          // A new action was captured by CGEvent tap
+          macroRecordingSteps++;
+          $recSteps.textContent = macroRecordingSteps + (macroRecordingSteps === 1 ? ' step' : ' steps');
+          $stepsSpinner.style.display = 'none';
+
+          const recRow = document.createElement('div');
+          recRow.className = 'srow rec';
+          const recDesc = msg.lastAction || '';
+          recRow.innerHTML =
+            '<span class="sbadge">' + macroRecordingSteps + '</span>' +
+            '<span><span class="stool">capture</span>' +
+            (recDesc ? '<span class="sdesc">' + esc(recDesc.slice(0, 100)) + '</span>' : '') +
+            '</span>';
+          $stepsList.appendChild(recRow);
+          $stepsList.scrollTop = $stepsList.scrollHeight;
+
+          setStatus('Step ' + macroRecordingSteps + ': ' + (msg.lastAction || 'captured'));
+          $tabLabel.textContent = 'Rec: ' + macroRecordingSteps;
+          updateNativeSize();
+          break;
+        }
+
+        case 'macro_saved': {
+          // Recording stopped and saved
+          $shell.classList.remove('recording');
+          nativePost({ action: 'stopRecording' });
+
+          setOrb('speaking');
+          const macroName = msg.name || 'Macro';
+          const macroSteps = msg.steps || macroRecordingSteps;
+          setStatus('Macro saved');
+
+          $stepsWrap.className = 'steps-wrap';
+          $resultWrap.className = 'result-wrap vis';
+          $resultBox.className = 'result-box ok';
+          $resultLabel.textContent = 'Macro Saved';
+          $resultText.textContent = '"' + macroName + '" — ' + macroSteps + ' steps recorded';
+          $tabLabel.textContent = 'Saved';
+
+          syncRecButton();
+          updateNativeSize();
+          scheduleIdleReset(8000);
+          break;
+        }
+
+        case 'macro_replay':
+          setOrb('processing');
+          setStatus('Replaying: ' + (msg.macroName || 'macro'));
+          $tabLabel.textContent = 'Replaying...';
+
+          // Show replay progress bar and steps area
+          $replayBar.className = 'replay-bar vis';
+          $replayFill.style.width = '0%';
+          $replayCount.textContent = '0 / ?';
+          $replayLabel.textContent = 'Replaying';
+          $stepsList.innerHTML = '';
+          $stepsWrap.className = 'steps-wrap vis';
+          $stepsSpinner.style.display = '';
+          $stepsSpinner.textContent = 'Starting replay...';
+
+          updateNativeSize();
+          break;
+
+        case 'replay_progress': {
+          // Update progress bar
+          const pct = msg.total > 0 ? ((msg.step + 1) / msg.total * 100) : 0;
+          $replayFill.style.width = pct.toFixed(1) + '%';
+          $replayCount.textContent = (msg.step + 1) + ' / ' + msg.total;
+          $stepsSpinner.style.display = 'none';
+
+          // Show current step with tier badge
+          const rpRow = document.createElement('div');
+          rpRow.className = 'srow';
+          const tierClass = msg.tier === 2 ? 't2' : 't1';
+          const tierLabel = msg.tier === 2 ? 'AX' : 'XY';
+          const rpDesc = msg.description || msg.type || '';
+          rpRow.innerHTML =
+            '<span class="sbadge">' + (msg.step + 1) + '</span>' +
+            '<span>' +
+              '<span class="stool">' + esc(rpDesc.slice(0, 60)) + '</span>' +
+              (msg.tier ? '<span class="tier-badge ' + tierClass + '">' + tierLabel + '</span>' : '') +
+            '</span>';
+          $stepsList.appendChild(rpRow);
+          $stepsList.scrollTop = $stepsList.scrollHeight;
+
+          // Show settle wait status
+          if (msg.settled === false) {
+            $replayLabel.textContent = 'Waiting for screen...';
+          } else {
+            $replayLabel.textContent = 'Replaying';
+          }
+
+          setStatus('Step ' + (msg.step + 1) + '/' + msg.total + (msg.tier === 2 ? ' (AX match)' : ''));
+          $tabLabel.textContent = (msg.step + 1) + '/' + msg.total;
+          updateNativeSize();
+          break;
+        }
+
+        case 'replay_complete':
+          $replayFill.style.width = '100%';
+          $replayLabel.textContent = 'Complete';
+          setOrb('speaking');
+          setStatus('Replay complete');
+          $tabLabel.textContent = 'Done';
+          updateNativeSize();
+          scheduleIdleReset(8000);
+          break;
+
+        case 'show_macro_library':
+          macroLibraryOpen = true;
+          $macroPanel.classList.add('active');
+          loadMacros();
+          break;
+
+        case 'replay_progress': {
+          // Add tier indicator to existing replay UI
+          if (msg.tier) {
+            const tierHtml = '<span class="replay-tier t' + msg.tier + '">T' + msg.tier + '</span>';
+            const labelEl = $('replayLabel');
+            if (labelEl && !labelEl.querySelector('.replay-tier')) {
+              labelEl.innerHTML = 'Replaying ' + tierHtml;
+            } else if (labelEl) {
+              const existing = labelEl.querySelector('.replay-tier');
+              if (existing) { existing.className = 'replay-tier t' + msg.tier; existing.textContent = 'T' + msg.tier; }
+            }
+          }
+          // Fall through to existing handler
+        }
+
+        // ---- Meeting Proxy Events ----
+        case 'proxy_start':
+          proxyActive = true;
+          $btnProxy.classList.add('proxy-active');
+          $proxyPanel.classList.add('vis'); afterPanelToggle();
+          $proxyStatus.textContent = 'Proxy Active';
+          $proxyStatus.className = 'proxy-status';
+          $proxyContext.innerHTML = '';
+          $proxyResponseCard.classList.remove('vis');
+          $btnProxyGenerate.disabled = false;
+          updateNativeSize();
+          break;
+
+        case 'proxy_transcript': {
+          const line = document.createElement('div');
+          line.className = 'ctx-line';
+          line.textContent = msg.text;
+          $proxyContext.appendChild(line);
+          // Keep only last 8 lines visible
+          while ($proxyContext.children.length > 8) {
+            $proxyContext.removeChild($proxyContext.firstChild);
+          }
+          $proxyContext.scrollTop = $proxyContext.scrollHeight;
+          updateNativeSize();
+          break;
+        }
+
+        case 'proxy_generating':
+          $proxyStatus.textContent = 'Generating...';
+          $proxyStatus.className = 'proxy-status generating';
+          $btnProxyGenerate.disabled = true;
+          break;
+
+        case 'proxy_response':
+          proxyHasPending = !msg.auto;
+          $proxyResponseLabel.textContent = msg.auto ? 'Auto Response' : 'Pending Response';
+          $proxyResponseLabel.className = msg.auto ? 'proxy-response-label auto' : 'proxy-response-label';
+          $proxyResponseText.textContent = msg.text;
+          $proxyResponseCard.classList.add('vis');
+          $proxyResponseCard.classList.remove('sent');
+          $proxyActions.style.display = msg.auto ? 'none' : 'flex';
+          $proxyStatus.textContent = msg.auto ? 'Auto-sending...' : 'Review Response';
+          $proxyStatus.className = 'proxy-status';
+          $btnProxyGenerate.disabled = false;
+          updateNativeSize();
+          break;
+
+        case 'proxy_sent':
+          proxyHasPending = false;
+          $proxyResponseLabel.textContent = 'Sent';
+          $proxyResponseLabel.className = 'proxy-response-label sent';
+          $proxyResponseCard.classList.add('sent');
+          $proxyActions.style.display = 'none';
+          $proxyStatus.textContent = 'Proxy Active';
+          $proxyStatus.className = 'proxy-status';
+          setTimeout(() => {
+            $proxyResponseCard.classList.remove('vis', 'sent');
+            updateNativeSize();
+          }, 4000);
+          updateNativeSize();
+          break;
+
+        case 'proxy_cancelled':
+          proxyHasPending = false;
+          $proxyResponseCard.classList.remove('vis');
+          $proxyStatus.textContent = 'Proxy Active';
+          $proxyStatus.className = 'proxy-status';
+          updateNativeSize();
+          break;
+
+        case 'proxy_muted':
+          proxyMuted = msg.muted;
+          $btnProxyMute.textContent = proxyMuted ? 'Unmute' : 'Mute';
+          $btnProxyMute.classList.toggle('muted', proxyMuted);
+          $btnProxy.classList.toggle('proxy-muted', proxyMuted);
+          $proxyStatus.textContent = proxyMuted ? 'Muted' : 'Proxy Active';
+          $proxyStatus.className = proxyMuted ? 'proxy-status muted' : 'proxy-status';
+          break;
+
+        case 'proxy_autopilot':
+          proxyAutoPilot = msg.enabled;
+          $btnAutopilot.textContent = 'Auto: ' + (proxyAutoPilot ? 'ON' : 'OFF');
+          $btnAutopilot.classList.toggle('active', proxyAutoPilot);
+          break;
+
+        case 'proxy_stop':
+          proxyActive = false;
+          proxyMuted = false;
+          proxyHasPending = false;
+          proxyAutoPilot = false;
+          $btnProxy.classList.remove('active', 'muted', 'proxy-active', 'proxy-muted');
+          $proxyResponseCard.classList.remove('vis');
+          $btnProxyGenerate.disabled = true;
+          $btnAutopilot.textContent = 'Auto: OFF';
+          $btnAutopilot.classList.remove('active');
+          $btnProxyMute.textContent = 'Mute';
+          $btnProxyMute.classList.remove('muted');
+          $proxyContext.innerHTML = '';
+
+          // If Notes is NOT active, show end card for proxy-only session
+          if (!meetingActive) {
+            $proxyPanel.classList.remove('vis');
+            showMeetEndCard(null, msg.duration || 0, (msg.responseCount || 0) + ' AI responses sent.', '');
+          } else {
+            // Notes still running — just clean up proxy panel
+            setTimeout(() => {
+              $proxyPanel.classList.remove('vis'); afterPanelToggle();
+              updateNativeSize();
+            }, 1000);
+          }
+          updateNativeSize();
+          break;
+
+                // ---- Meeting Notes Events ----
+        case 'meeting_start':
+          meetingActive = true;
+          if (msg.meetingId) activeMeetingId = msg.meetingId;
+          $btnMeet.classList.add('rec-active');
+          $meetingPanel.classList.add('vis'); afterPanelToggle();
+          $meetStatus.textContent = 'Recording';
+          $meetStatus.className = 'meet-status';
+          $meetTranscript.innerHTML = '';
+          $meetNotes.innerHTML = '';
+          $meetSummary.innerHTML = '';
+          $meetSummary.classList.remove('vis');
+          if (!meetingTimerInterval) startMeetingTimer();
+          updateNativeSize();
+          break;
+
+        case 'meeting_chunk':
+          // Chunk recorded - just a progress indicator
+          break;
+
+        case 'meeting_transcript':
+          if (msg.text) {
+            const line = document.createElement('div');
+            line.className = 'mt-line';
+            line.textContent = msg.text;
+            $meetTranscript.appendChild(line);
+            $meetTranscript.scrollTop = $meetTranscript.scrollHeight;
+            updateNativeSize();
+          }
+          break;
+
+        case 'meeting_notes':
+          if (msg.notes) {
+            renderMeetNotes(msg.notes);
+            updateNativeSize();
+          }
+          break;
+
+        case 'meeting_processing':
+          $meetStatus.textContent = 'Generating summary...';
+          $meetStatus.className = 'meet-status processing';
+          updateNativeSize();
+          break;
+
+        case 'meeting_summary':
+          meetingActive = false;
+          activeMeetingId = null;
+          $btnMeet.classList.remove('rec-active');
+          stopMeetingTimer();
+          // Show meeting-end card with summary
+          showMeetEndCard(
+            msg.meetingId || lastMeetingId,
+            msg.duration || lastMeetingDuration,
+            msg.summary || '',
+            msg.title || ''
+          );
+          // Also update meeting panel summary for reference
+          if (msg.summary) {
+            $meetSummary.innerHTML = renderMarkdown(esc(msg.summary));
+            $meetSummary.classList.add('vis');
+          }
+          if (msg.notes) renderMeetNotes(msg.notes);
+          break;
+
+        case 'meeting_stop':
+          if (meetingActive) {
+            meetingActive = false;
+            $btnMeet.classList.remove('rec-active');
+            stopMeetingTimer();
+          }
+          if (msg.duration) {
+            $meetTimer.textContent = formatMeetTime(msg.duration);
+            lastMeetingDuration = msg.duration;
+          }
+          if (msg.meetingId) lastMeetingId = msg.meetingId;
+          updateNativeSize();
+          break;
+
+        case 'meeting_error':
+          $meetStatus.textContent = 'Error';
+          $meetStatus.className = 'meet-status';
+          $meetStatus.style.color = 'var(--tint-red)';
+          updateNativeSize();
+          break;
+
+                case 'idle':
+          resetIdle();
+          break;
+      }
+    }
+
+    // ============================================================
+    // COMMUNICATION
+    // ============================================================
+    if (IS_NATIVE) {
+      // (D) Native SSE: EventSource handles connection state via onopen/onerror.
+      // No heartbeat timer needed — SSE protocol provides built-in keep-alive detection.
+      let sse = null;
+      let retries = 0;
+
+      function connectSSE() {
+        sse = new EventSource(API_BASE + '/voice/overlay/stream?token=' + TOKEN);
+        sse.onopen = () => {
+          retries = 0;
+          setConnected(true);
+          // Reset to idle on (re)connect - clears stale "Working" state from prior session
+          resetIdle();
+        };
+        sse.onmessage = (e) => {
+          try { handleMessage(JSON.parse(e.data)); } catch(err) {}
+        };
+        sse.onerror = () => {
+          setConnected(false);
+          sse.close();
+          sse = null;
+          retries++;
+          // Fast reconnect: 500ms, 1s, 2s, cap 3s (was 1-10s)
+          setTimeout(connectSSE, Math.min(retries * 500, 3000));
+        };
+      }
+      connectSSE();
+    } else {
+      // Browser BroadcastChannel mode
+      const ch = new BroadcastChannel('capy-voice');
+      ch.onmessage = (e) => handleMessage(e.data);
+      ch.postMessage({ type: 'overlay_connected' });
+      heartbeatTimer = setTimeout(() => {
+        if (!connected) {
+          setStatus('Voice tab not detected');
+          $dcBar.className = 'dc-bar vis';
+        }
+      }, 5000);
+      // (D) 10s ping interval < 15s heartbeat timeout (provides 5s grace)
+      setInterval(() => ch.postMessage({ type: 'overlay_ping' }), 10000);
+    }
+
+    // ============================================================
+    // NATIVE BRIDGE
+    // ============================================================
+    function nativePost(msg) {
+      try {
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.overlay) {
+          window.webkit.messageHandlers.overlay.postMessage(msg);
+          return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+
+    // ============================================================
+    // DYNAMIC SIZING — panel height follows content
+    // ============================================================
+    // (E) Idle = header only (~56px). Active = grows to fit cards.
+    // Panel anchors at top-right corner: height changes move the bottom edge.
+    // Debounced to avoid jittering during rapid updates.
+    let resizeTimer = null;
+    function updateNativeSize() {
+      if (!IS_NATIVE || document.body.classList.contains('collapsed')) return;
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {  // 16ms = one frame at 60fps
+        // Can't use shell.scrollHeight — shell has position:fixed;inset:0 (fills viewport).
+        // Instead: sum the heights of visible content elements.
+        const header = document.querySelector('.header');
+        let h = header.offsetHeight; // Always visible (~56px)
+
+        // DC bar if visible
+        if ($dcBar.classList.contains('vis')) h += $dcBar.offsetHeight;
+
+        // Sum visible body area children (cards, pills, steps, results)
+        const bodyArea = document.getElementById('bodyArea');
+        for (const child of bodyArea.children) {
+          const style = getComputedStyle(child);
+          if (style.display !== 'none') {
+            h += child.offsetHeight;
+            h += parseInt(style.marginTop || 0) + parseInt(style.marginBottom || 0);
+          }
+        }
+
+        // Bottom padding
+        h += 8;
+
+        nativePost({ action: 'resize', height: Math.max(56, h) });
+      }, 16);
+    }
+
+    // ============================================================
+    // WINDOW DRAGGING — JS-driven via message bridge
+    // ============================================================
+    // (D) -webkit-app-region:drag does NOT work in WKWebView (Chromium/Electron only).
+    // Therefore: track mousedown/mousemove on drag zones, send screen-coordinate
+    // deltas to Swift which moves the NSPanel via setFrame().
+    (function() {
+      let dragging = false;
+      let lastX = 0, lastY = 0;
+      let moved = false;
+      // (A) Apple NSEvent drag hysteresis threshold = 4px
+      const DRAG_THRESHOLD = 4;
+
+      function isDragZone(el) {
+        if (el.closest('.hbtn, .macro-panel, .error-recovery, .confirm-dialog')) return false;
+        if (el.closest('.header, .tab-pill')) return true;
+        return false;
+      }
+
+      document.addEventListener('mousedown', (e) => {
+        if (!isDragZone(e.target)) return;
+        dragging = true;
+        moved = false;
+        lastX = e.screenX;
+        lastY = e.screenY;
+        e.preventDefault();
+      }, true);
+
+      document.addEventListener('mousemove', (e) => {
+        if (!dragging) return;
+        const dx = e.screenX - lastX;
+        const dy = e.screenY - lastY;
+        if (!moved && Math.abs(dx) + Math.abs(dy) < DRAG_THRESHOLD) return;
+        moved = true;
+        lastX = e.screenX;
+        lastY = e.screenY;
+        nativePost({ action: 'move', dx: dx, dy: dy });
+      }, true);
+
+      document.addEventListener('mouseup', (e) => {
+        if (!dragging) return;
+        dragging = false;
+        if (!moved) {
+          const el = e.target;
+          if (el.closest('.tab-pill') && document.body.classList.contains('collapsed')) {
+            document.body.classList.remove('collapsed');
+            nativePost({ action: 'expand' });
+          }
+        }
+      }, true);
+    })();
+
+    // ============================================================
+    // WINDOW CONTROLS
+    // ============================================================
+    $('btnMin').onclick = () => {
+      document.body.classList.add('collapsed');
+      nativePost({ action: 'collapse' });
+    };
+
+    $('btnClose').onclick = () => window.close();
+
+
+    // ============================================================
+    // MACRO LIBRARY PANEL (Phase 3+4)
+    // ============================================================
+    const $macroPanel = $('macroPanel');
+    const $macroGrid = $('macroGrid');
+    const $macroSearchInput = $('macroSearchInput');
+    const $macroCount = $('macroCount');
+    const $btnLib = $('btnLib');
+    const $libBadge = $('libBadge');
+    const $macroPanelClose = $('macroPanelClose');
+    const $errorRecovery = $('errorRecovery');
+    const $confirmDialog = $('confirmDialog');
+
+    let macroLibraryOpen = false;
+    let macroList = [];
+    let macroSearchDebounce = null;
+
+    // Toggle library panel
+    $btnLib.onclick = () => {
+      macroLibraryOpen = !macroLibraryOpen;
+      if (macroLibraryOpen) {
+        if ($macroPanel) $macroPanel.classList.add('active');
+        loadMacros();
+        if ($macroSearchInput) $macroSearchInput.focus();
+      } else {
+        if ($macroPanel) $macroPanel.classList.remove('active');
+      }
+    };
+    if ($macroPanelClose) $macroPanelClose.onclick = () => {
+      macroLibraryOpen = false;
+      if ($macroPanel) $macroPanel.classList.remove('active');
+    };
+
+    // ---- MACRO RECORD BUTTON (direct API - no voice pipeline) ----
+    let _macroRecording = false; // authoritative state from server
+    if ($btnRec) $btnRec.onclick = async () => {
+      try {
+        if (_macroRecording) {
+          // STOP recording - direct API call
+          const res = await fetch(API_BASE + '/macro/record/stop', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN },
+            body: JSON.stringify({}),
+          });
+          const data = await res.json();
+          if (data.success || data.error === 'Not recording') {
+            _macroRecording = false;
+            $shell.classList.remove('recording');
+            nativePost({ action: 'stopRecording' });
+            syncRecButton();
+            if (data.success) {
+              setStatus('Macro saved: ' + (data.name || 'macro'));
+              emitMacroEvent && emitMacroEvent({ type: 'macro_saved', name: data.name, steps: data.stepCount });
+            }
+          }
+        } else {
+          // START recording - direct API call
+          const res = await fetch(API_BASE + '/macro/record/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN },
+            body: JSON.stringify({}),
+          });
+          const data = await res.json();
+          if (data.success) {
+            _macroRecording = true;
+            $shell.classList.add('recording');
+            nativePost({ action: 'startRecording', token: TOKEN, host: location.host });
+            syncRecButton();
+            setStatus('Recording macro...');
+            $tabLabel.textContent = 'Recording';
+          } else if (data.error && data.error.includes('Already recording')) {
+            // Server is recording but UI didn't know - fix state
+            _macroRecording = true;
+            $shell.classList.add('recording');
+            syncRecButton();
+          }
+        }
+      } catch (e) {
+        console.error('Macro record toggle failed:', e);
+        // Fallback: try voice command pipeline
+        const cmd = _macroRecording ? 'stop recording' : 'start recording';
+        fetch(API_BASE + '/voice/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN },
+          body: JSON.stringify({ command: cmd }),
+        }).catch(() => {});
+      }
+    };
+
+    // Sync btnRec appearance with recording state (driven by SSE events)
+    function syncRecButton() {
+      const isRec = $shell.classList.contains('recording');
+      _macroRecording = isRec;
+      if ($btnRec) $btnRec.classList.toggle('macro-rec-active', isRec);
+      if ($btnRecLabel) $btnRecLabel.textContent = isRec ? 'Stop' : 'Rec';
+    }
+
+    // Search with debounce
+    $macroSearchInput.oninput = () => {
+      clearTimeout(macroSearchDebounce);
+      macroSearchDebounce = setTimeout(() => loadMacros($macroSearchInput.value), 200);
+    };
+
+    async function loadMacros(query) {
+      try {
+        const url = query
+          ? API_BASE + '/macro/list?q=' + encodeURIComponent(query)
+          : API_BASE + '/macro/list';
+        const res = await fetch(url, {
+          headers: { 'Authorization': 'Bearer ' + TOKEN }
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        macroList = data.macros || [];
+        renderMacroGrid(macroList);
+        $macroCount.textContent = macroList.length + ' macro' + (macroList.length !== 1 ? 's' : '');
+        $libBadge.textContent = macroList.length > 0 ? macroList.length : '';
+      } catch(e) {
+        console.warn('[Library] Load error:', e);
+      }
+    }
+
+    function renderMacroGrid(macros) {
+      if (macros.length === 0) {
+        if ($macroGrid) $macroGrid.innerHTML = '<div class="macro-empty"><div class="macro-empty-icon">&#9881;</div>No macros yet<br><small>Say "Hey Capy, watch me" to record</small></div>';
+        return;
+      }
+      if ($macroGrid) $macroGrid.innerHTML = macros.map(m => {
+        const ago = timeAgo(m.lastUsed || m.createdAt);
+        const appIcon = getAppEmoji(m.appContext || '');
+        return '<div class="macro-card" data-id="' + esc(m.id) + '">' +
+          '<div class="macro-card-name">' + esc(m.name || m.id) + '</div>' +
+          '<div class="macro-card-app">' + appIcon + ' ' + esc(m.appContext || 'Desktop') + '</div>' +
+          '<div class="macro-card-meta">' +
+            '<span>' + (m.stepCount || 0) + ' steps</span>' +
+            '<span>' + ago + '</span>' +
+          '</div>' +
+          '<div class="macro-card-btns">' +
+            '<button class="mcbtn-run" onclick="runMacro(\'' + esc(m.id) + '\')">Run</button>' +
+            '<button class="mcbtn-del" onclick="deleteMacroConfirm(\'' + esc(m.id) + '\',\'' + esc(m.name||'') + '\')">Del</button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+    }
+
+    function getAppEmoji(app) {
+      const a = (app || '').toLowerCase();
+      if (a.includes('finder')) return '&#128193;';
+      if (a.includes('safari') || a.includes('chrome') || a.includes('firefox')) return '&#127760;';
+      if (a.includes('terminal') || a.includes('iterm')) return '&#128187;';
+      if (a.includes('code') || a.includes('xcode')) return '&#128221;';
+      if (a.includes('mail')) return '&#9993;';
+      if (a.includes('calendar')) return '&#128197;';
+      if (a.includes('notes')) return '&#128196;';
+      if (a.includes('slack') || a.includes('discord') || a.includes('messages')) return '&#128172;';
+      return '&#9881;';
+    }
+
+    function timeAgo(ts) {
+      if (!ts) return 'Never';
+      const d = typeof ts === 'string' ? new Date(ts) : new Date(ts);
+      const s = Math.floor((Date.now() - d.getTime()) / 1000);
+      if (s < 60) return 'Just now';
+      if (s < 3600) return Math.floor(s/60) + 'm ago';
+      if (s < 86400) return Math.floor(s/3600) + 'h ago';
+      if (s < 604800) return Math.floor(s/86400) + 'd ago';
+      return d.toLocaleDateString();
+    }
+
+    async function runMacro(id) {
+      macroLibraryOpen = false;
+      $macroPanel.classList.remove('active');
+      try {
+        const res = await fetch(API_BASE + '/macro/replay/' + id, {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        const data = await res.json();
+        if (!data.success) console.warn('[Library] Replay result:', data);
+      } catch(e) {
+        console.error('[Library] Replay error:', e);
+      }
+    }
+
+    let pendingDeleteId = null;
+    function deleteMacroConfirm(id, name) {
+      pendingDeleteId = id;
+      $('confirmMsg').textContent = 'Delete "' + (name || id) + '"?';
+      $confirmDialog.classList.add('active');
+    }
+    $('confirmCancel').onclick = () => {
+      pendingDeleteId = null;
+      $confirmDialog.classList.remove('active');
+    };
+    $('confirmOk').onclick = async () => {
+      $confirmDialog.classList.remove('active');
+      if (!pendingDeleteId) return;
+      try {
+        await fetch(API_BASE + '/macro/' + pendingDeleteId, {
+          method: 'DELETE',
+          headers: { 'Authorization': 'Bearer ' + TOKEN }
+        });
+        loadMacros($macroSearchInput.value);
+      } catch(e) {}
+      pendingDeleteId = null;
+    };
+
+    // Error Recovery UI
+    let errorRecoveryResolve = null;
+    function showErrorRecovery(stepNum, detail) {
+      $('errTitle').textContent = 'Step ' + stepNum + ' Failed';
+      $('errDetail').textContent = detail || 'Could not find the target element';
+      $errorRecovery.classList.add('active');
+      return new Promise(resolve => { errorRecoveryResolve = resolve; });
+    }
+    $('errSkip').onclick = () => { $errorRecovery.classList.remove('active'); if (errorRecoveryResolve) errorRecoveryResolve('skip'); };
+    $('errRetry').onclick = () => { $errorRecovery.classList.remove('active'); if (errorRecoveryResolve) errorRecoveryResolve('retry'); };
+    $('errManual').onclick = () => { $errorRecovery.classList.remove('active'); if (errorRecoveryResolve) errorRecoveryResolve('manual'); };
+    $('errAbort').onclick = () => { $errorRecovery.classList.remove('active'); if (errorRecoveryResolve) errorRecoveryResolve('abort'); };
+
+    // Add replay tier indicator to replay progress handler
+    const origHandleReplayProgress = function(msg) {
+      // Already handled in main handleMessage - this enhances with tier info
+      const tierEl = document.querySelector('.replay-tier');
+      if (tierEl && msg.tier) {
+        tierEl.className = 'replay-tier t' + msg.tier;
+        tierEl.textContent = 'T' + msg.tier;
+      }
+    };
+
+    // Handle show_macro_library event from voice commands
+    // (Integrated in handleMessage switch)
+
+    // Load macro count on startup (for badge)
+    setTimeout(() => loadMacros(), 2000);
+
+    // Cleanup on page unload
+    window.addEventListener('beforeunload', () => {
+      if (typeof sse !== 'undefined' && sse) { sse.close(); sse = null; }
+    });
+
+  </script>
+</body>
+</html>
+
+

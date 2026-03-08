@@ -26,23 +26,41 @@ function execCommand(command, options = {}) {
 
     const child = spawn('/bin/zsh', ['-l', '-c', command], {
       cwd,
-      timeout,
       env: { ...process.env, ...options.env },
-      maxBuffer: 10 * 1024 * 1024, // 10MB
     });
+
+    // Manual timeout enforcement (spawn doesn't support timeout option)
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL'); }, 2000);
+    }, timeout);
 
     let stdout = '';
     let stderr = '';
+    const MAX_OUTPUT = 10 * 1024 * 1024; // 10MB
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
 
     child.stdout.on('data', (data) => {
-      stdout += data.toString();
+      if (stdout.length < MAX_OUTPUT) {
+        stdout += data.toString();
+      } else if (!stdoutTruncated) {
+        stdoutTruncated = true;
+        stdout += '\n[output truncated at 10MB]';
+      }
     });
 
     child.stderr.on('data', (data) => {
-      stderr += data.toString();
+      if (stderr.length < MAX_OUTPUT) {
+        stderr += data.toString();
+      } else if (!stderrTruncated) {
+        stderrTruncated = true;
+        stderr += '\n[output truncated at 10MB]';
+      }
     });
 
     child.on('close', (code) => {
+      clearTimeout(timer);
       resolve({
         exitCode: code,
         stdout: stdout.trim(),

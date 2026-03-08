@@ -25,16 +25,16 @@ async function clipboardRead() {
 
 // Write to clipboard
 async function clipboardWrite(text) {
-  // Use osascript to safely set clipboard (avoids shell injection)
-  const escaped = text.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  await execCommand(`osascript -e 'set the clipboard to "${escaped}"'`);
+  // Use stdin pipe to avoid any shell injection
+  const { execSync } = require('child_process');
+  execSync('pbcopy', { input: text, timeout: 5000 });
   return { written: true };
 }
 
 // Send macOS notification
 async function notify(title, message) {
-  const t = title.replace(/"/g, '\\"');
-  const m = message.replace(/"/g, '\\"');
+  const t = title.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/'/g, '');
+  const m = message.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/'/g, '');
   await execCommand(
     `osascript -e 'display notification "${m}" with title "${t}"'`
   );
@@ -62,7 +62,11 @@ async function systemInfo() {
 
 // Open a file or URL with default app
 async function open(target) {
-  await execCommand(`open "${target}"`);
+  // Validate target doesn't contain shell metacharacters
+  if (/[;&|`$()]/.test(target)) {
+    throw new Error('Invalid target: contains shell metacharacters');
+  }
+  await execCommand(`open "${target.replace(/"/g, '\\"')}"`);
   return { opened: target };
 }
 

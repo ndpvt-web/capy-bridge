@@ -1,0 +1,1304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hey Capy - Voice Assistant</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    :root {
+      --bg: #08080d;
+      --surface: rgba(255,255,255,0.04);
+      --surface-hover: rgba(255,255,255,0.08);
+      --border: rgba(255,255,255,0.08);
+      --text: #e8e8ed;
+      --muted: #6e6e80;
+      --accent: #5B8FF9;
+      --accent-glow: rgba(91,143,249,0.4);
+      --green: #34C759;
+      --orange: #FF9F0A;
+      --red: #FF453A;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif;
+      min-height: 100vh;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    /* ============ LAYOUT ============ */
+    .app {
+      display: flex;
+      height: 100vh;
+    }
+
+    .main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    .sidebar {
+      width: 320px;
+      border-left: 1px solid var(--border);
+      background: rgba(255,255,255,0.02);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* ============ STATUS BAR ============ */
+    .status-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      padding: 16px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      z-index: 10;
+    }
+
+    .status-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .logo {
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.3px;
+      color: var(--muted);
+    }
+
+    .logo span { color: var(--accent); }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      animation: pulse-dot 2s ease infinite;
+    }
+
+    .status-dot.offline { background: var(--red); animation: none; }
+    .status-dot.warning { background: var(--orange); }
+
+    .status-text {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.4; }
+    }
+
+    /* ============ ORB ============ */
+    .orb-container {
+      position: relative;
+      width: 200px;
+      height: 200px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 48px;
+    }
+
+    .orb-glow {
+      position: absolute;
+      width: 300px;
+      height: 300px;
+      border-radius: 50%;
+      background: radial-gradient(circle, var(--accent-glow) 0%, transparent 70%);
+      opacity: 0;
+      transition: opacity 0.6s ease;
+      pointer-events: none;
+    }
+
+    .orb {
+      width: 140px;
+      height: 140px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #3a7bd5 0%, #5B8FF9 50%, #8bb4f9 100%);
+      position: relative;
+      transition: transform 0.4s ease, opacity 0.4s ease;
+      cursor: pointer;
+    }
+
+    .orb::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      background: linear-gradient(135deg, rgba(255,255,255,0.2) 0%, transparent 60%);
+    }
+
+    /* Orb States */
+    .state-idle .orb {
+      opacity: 0.25;
+      animation: orb-idle 4s ease-in-out infinite;
+    }
+    .state-idle .orb-glow { opacity: 0; }
+
+    .state-listening .orb {
+      opacity: 1;
+      animation: orb-listen 1.5s ease-in-out infinite;
+    }
+    .state-listening .orb-glow { opacity: 0.5; }
+
+    .state-activated .orb {
+      opacity: 1;
+      transform: scale(1.15);
+      animation: orb-activated 0.8s ease-in-out infinite;
+      background: linear-gradient(135deg, #2563eb 0%, #5B8FF9 50%, #93c5fd 100%);
+    }
+    .state-activated .orb-glow { opacity: 0.8; }
+
+    .state-processing .orb {
+      opacity: 1;
+      animation: orb-process 1.2s linear infinite;
+      background: conic-gradient(from 0deg, #3a7bd5, #5B8FF9, #93c5fd, #3a7bd5);
+    }
+    .state-processing .orb-glow {
+      opacity: 0.6;
+      animation: glow-pulse 1.2s ease infinite;
+    }
+
+    .state-speaking .orb {
+      opacity: 1;
+      animation: orb-speak 0.6s ease-in-out infinite;
+      background: linear-gradient(135deg, #059669 0%, #34d399 50%, #6ee7b7 100%);
+    }
+    .state-speaking .orb-glow {
+      opacity: 0.5;
+      background: radial-gradient(circle, rgba(52,199,89,0.4) 0%, transparent 70%);
+    }
+
+    .state-error .orb {
+      opacity: 1;
+      animation: orb-error 0.3s ease 3;
+      background: linear-gradient(135deg, #dc2626 0%, #f87171 50%, #fca5a5 100%);
+    }
+    .state-error .orb-glow {
+      opacity: 0.5;
+      background: radial-gradient(circle, rgba(255,69,58,0.4) 0%, transparent 70%);
+    }
+
+    @keyframes orb-idle {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.05); }
+    }
+
+    @keyframes orb-listen {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.1); }
+    }
+
+    @keyframes orb-activated {
+      0%, 100% { transform: scale(1.15); }
+      50% { transform: scale(1.2); }
+    }
+
+    @keyframes orb-process {
+      from { transform: rotate(0deg) scale(1.05); }
+      to { transform: rotate(360deg) scale(1.05); }
+    }
+
+    @keyframes orb-speak {
+      0%, 100% { transform: scale(1.05); }
+      50% { transform: scale(1.12); }
+    }
+
+    @keyframes orb-error {
+      0%, 100% { transform: translateX(0); }
+      25% { transform: translateX(-6px); }
+      75% { transform: translateX(6px); }
+    }
+
+    @keyframes glow-pulse {
+      0%, 100% { opacity: 0.4; transform: scale(1); }
+      50% { opacity: 0.8; transform: scale(1.1); }
+    }
+
+    /* ============ TRANSCRIPT ============ */
+    .transcript-area {
+      text-align: center;
+      max-width: 600px;
+      min-height: 80px;
+    }
+
+    .wake-label {
+      font-size: 22px;
+      font-weight: 500;
+      color: var(--muted);
+      letter-spacing: -0.3px;
+      transition: all 0.3s ease;
+    }
+
+    .state-listening .wake-label,
+    .state-activated .wake-label {
+      color: var(--accent);
+    }
+
+    .transcript {
+      font-size: 28px;
+      font-weight: 500;
+      line-height: 1.3;
+      letter-spacing: -0.5px;
+      color: var(--text);
+      margin-top: 8px;
+      min-height: 40px;
+    }
+
+    .transcript .interim {
+      color: var(--muted);
+    }
+
+    .response-text {
+      font-size: 16px;
+      color: var(--muted);
+      margin-top: 16px;
+      max-width: 500px;
+      line-height: 1.5;
+    }
+
+    /* ============ STEP INDICATOR ============ */
+    .steps-indicator {
+      position: absolute;
+      bottom: 40px;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .step-count {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 6px 14px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .step-action {
+      background: rgba(91,143,249,0.1);
+      border: 1px solid rgba(91,143,249,0.2);
+      color: var(--accent);
+      border-radius: 20px;
+      padding: 6px 14px;
+    }
+
+    /* ============ SIDEBAR ============ */
+    .sidebar-header {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .sidebar-header h3 {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    .clear-btn {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: 12px;
+      cursor: pointer;
+      padding: 4px 8px;
+      border-radius: 6px;
+    }
+
+    .clear-btn:hover {
+      background: var(--surface-hover);
+      color: var(--text);
+    }
+
+    .history-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px;
+    }
+
+    .history-item {
+      padding: 12px;
+      border-radius: 10px;
+      margin-bottom: 4px;
+      cursor: default;
+      transition: background 0.2s;
+    }
+
+    .history-item:hover {
+      background: var(--surface-hover);
+    }
+
+    .history-command {
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--text);
+      margin-bottom: 4px;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .history-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .history-status {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .history-status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+    }
+
+    .history-status-dot.success { background: var(--green); }
+    .history-status-dot.error { background: var(--red); }
+    .history-status-dot.pending { background: var(--orange); animation: pulse-dot 1s ease infinite; }
+
+    .history-empty {
+      padding: 40px 20px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    /* ============ TOAST ============ */
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%) translateY(100px);
+      background: rgba(30,30,40,0.95);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 20px;
+      font-size: 14px;
+      backdrop-filter: blur(20px);
+      z-index: 100;
+      transition: transform 0.3s ease;
+      max-width: 400px;
+    }
+
+    .toast.show {
+      transform: translateX(-50%) translateY(0);
+    }
+
+    .toast.error { border-color: rgba(255,69,58,0.3); color: var(--red); }
+    .toast.success { border-color: rgba(52,199,89,0.3); color: var(--green); }
+
+    /* ============ UNSUPPORTED ============ */
+    .unsupported {
+      display: none;
+      text-align: center;
+      padding: 60px 40px;
+    }
+
+    .unsupported h2 {
+      font-size: 24px;
+      margin-bottom: 16px;
+    }
+
+    .unsupported p {
+      color: var(--muted);
+      line-height: 1.6;
+    }
+
+    /* ============ SCROLLBAR ============ */
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="main state-idle" id="main">
+      <!-- Status Bar -->
+      <div class="status-bar">
+        <div class="status-left">
+          <span class="logo">Hey <span>Capy</span></span>
+          <div class="status-dot" id="statusDot"></div>
+          <span class="status-text" id="statusText">Connecting...</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:12px;">
+          <span class="status-text" id="micStatus">Mic: --</span>
+          <button id="overlayBtn" style="background:var(--surface);border:1px solid var(--border);color:var(--muted);font-size:11px;padding:5px 10px;border-radius:8px;cursor:pointer;font-family:inherit;transition:all 0.2s;" onmouseover="this.style.background='var(--surface-hover)';this.style.color='var(--text)'" onmouseout="this.style.background='var(--surface)';this.style.color='var(--muted)'">Pop Out</button>
+        </div>
+      </div>
+
+      <!-- Orb -->
+      <div class="orb-container">
+        <div class="orb-glow"></div>
+        <div class="orb" id="orb" title="Click to activate manually"></div>
+      </div>
+
+      <!-- Transcript Area -->
+      <div class="transcript-area">
+        <div class="wake-label" id="wakeLabel">Say "Hey Capy" to start</div>
+        <div class="transcript" id="transcript"></div>
+        <div class="response-text" id="responseText"></div>
+      </div>
+
+      <!-- Steps Indicator -->
+      <div class="steps-indicator" id="stepsIndicator" style="display:none;">
+        <span class="step-count" id="stepCount">Step 0</span>
+        <span class="step-action" id="stepAction">--</span>
+      </div>
+    </div>
+
+    <!-- History Sidebar -->
+    <div class="sidebar">
+      <div class="sidebar-header">
+        <h3>History</h3>
+        <button class="clear-btn" id="clearHistory">Clear</button>
+      </div>
+      <div class="history-list" id="historyList">
+        <div class="history-empty">No commands yet</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Unsupported Browser -->
+  <div class="unsupported" id="unsupported">
+    <h2>Browser Not Supported</h2>
+    <p>Hey Capy requires Web Speech API.<br>Please use Chrome, Edge, or Safari.</p>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast"></div>
+
+  <script>
+    // ============================================================
+    // CONFIG
+    // ============================================================
+    const params = new URLSearchParams(window.location.search);
+    const TOKEN = params.get('token') || '';
+    const API_BASE = window.location.origin;
+    // Regex patterns for wake word
+    const WAKE_PATTERNS = [
+      /hey\s+cap+y[,.:!?\s]*(.*)/i,
+      /hey\s+cap+ie[,.:!?\s]*(.*)/i,
+      /hey\s+copy[,.:!?\s]*(.*)/i,
+      /hey\s+capi[,.:!?\s]*(.*)/i,
+      /hey\s+kap+[iy][,.:!?\s]*(.*)/i,
+      /hae\s+kap+[iy][,.:!?\s]*(.*)/i,
+      /hay\s+cap+[iy][,.:!?\s]*(.*)/i,
+      /hey\s+happy[,.:!?\s]*(.*)/i,
+      /a\s+cap+y[,.:!?\s]*(.*)/i,
+      /a\s+kap+[iy][,.:!?\s]*(.*)/i,
+    ];
+    // Fuzzy word matching (same as capy-voice.js daemon)
+    const HEY_LIKE = ['hey', 'hay', 'hae', 'a', 'eh', 'day', 'say', 'they', 'he', 'hi'];
+    const CAPY_LIKE = ['capy', 'cappy', 'cappie', 'kapi', 'kappi', 'copy', 'capi',
+                       'happy', 'cappuccino', 'capie', 'coffee', 'poppy', 'kappy',
+                       'coppy', 'gapi', 'gabby', 'cabbie', 'cavity', 'cappie',
+                       'capi', 'cafe', 'copy', 'poppy', 'hobby'];
+    const SINGLE_WAKE = ['heycapy', 'haecapy', 'heycappy', 'haekapi', 'gigacapy', 'gigapie'];
+    const MAX_HISTORY = 20;
+    const COMMAND_TIMEOUT = 10000; // 10s to speak command after wake
+
+    // ============================================================
+    // STATE
+    // ============================================================
+    let recognition = null;
+    let isAwake = false;
+    let isProcessing = false;
+    let awakeTimer = null;
+    let restartCount = 0;
+    let audioCtx = null;
+    let isSpeaking = false;
+    let micMutedLocal = false;
+    let kokoroTTS = null;
+    let kokoroReady = false;
+    let history = JSON.parse(localStorage.getItem('capy-voice-history') || '[]');
+
+    // ============================================================
+    // DOM
+    // ============================================================
+    const $main = document.getElementById('main');
+    const $orb = document.getElementById('orb');
+    const $wakeLabel = document.getElementById('wakeLabel');
+    const $transcript = document.getElementById('transcript');
+    const $responseText = document.getElementById('responseText');
+    const $stepsIndicator = document.getElementById('stepsIndicator');
+    const $stepCount = document.getElementById('stepCount');
+    const $stepAction = document.getElementById('stepAction');
+    const $statusDot = document.getElementById('statusDot');
+    const $statusText = document.getElementById('statusText');
+    const $micStatus = document.getElementById('micStatus');
+    const $historyList = document.getElementById('historyList');
+    const $toast = document.getElementById('toast');
+
+    // ============================================================
+    // AUDIO FEEDBACK
+    // ============================================================
+    function getAudioCtx() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      return audioCtx;
+    }
+
+    function playTone(freq, duration, type = 'sine', vol = 0.15) {
+      try {
+        const ctx = getAudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = type;
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(vol, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + duration);
+      } catch (e) {}
+    }
+
+    function playActivation() {
+      playTone(500, 0.12);
+      setTimeout(() => playTone(800, 0.15), 100);
+    }
+
+    function playCompletion() {
+      playTone(600, 0.1);
+      setTimeout(() => playTone(800, 0.1), 80);
+      setTimeout(() => playTone(1000, 0.15), 160);
+    }
+
+    function playError() {
+      playTone(300, 0.15);
+      setTimeout(() => playTone(200, 0.2), 120);
+    }
+
+    // ============================================================
+    // TEXT-TO-SPEECH (Kokoro.js -> Browser SpeechSynthesis fallback)
+    // ============================================================
+
+    // --- WAV encoder for Kokoro output ---
+    function encodeWAV(samples, sampleRate) {
+      const len = samples.length;
+      const buffer = new ArrayBuffer(44 + len * 2);
+      const v = new DataView(buffer);
+      const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+      w(0, 'RIFF'); v.setUint32(4, 36 + len * 2, true); w(8, 'WAVE');
+      w(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+      v.setUint16(22, 1, true); v.setUint32(24, sampleRate, true);
+      v.setUint32(28, sampleRate * 2, true); v.setUint16(32, 2, true);
+      v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, len * 2, true);
+      for (let i = 0; i < len; i++) {
+        const s = Math.max(-1, Math.min(1, samples[i]));
+        v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+      }
+      return new Blob([buffer], { type: 'audio/wav' });
+    }
+
+    // --- Load Kokoro TTS in background ---
+    async function initKokoro() {
+      try {
+        console.log('[TTS] Loading Kokoro.js...');
+        const { KokoroTTS } = await import('https://cdn.jsdelivr.net/npm/kokoro-js@1/+esm');
+        kokoroTTS = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
+          dtype: 'q4',
+          device: 'wasm',
+        });
+        kokoroReady = true;
+        console.log('[TTS] Kokoro ready');
+      } catch (e) {
+        console.warn('[TTS] Kokoro failed, using browser TTS:', e.message);
+      }
+    }
+
+    // --- Browser SpeechSynthesis fallback ---
+    let ttsVoice = null;
+    function pickVoice() {
+      const voices = speechSynthesis.getVoices();
+      ttsVoice = voices.find(v => v.name === 'Samantha' && v.localService)
+        || voices.find(v => v.name.includes('Zoe') && v.localService)
+        || voices.find(v => v.name.includes('Karen') && v.localService)
+        || voices.find(v => v.lang.startsWith('en') && v.localService)
+        || voices.find(v => v.lang.startsWith('en'))
+        || voices[0];
+    }
+    if (window.speechSynthesis) {
+      if (speechSynthesis.onvoiceschanged !== undefined) speechSynthesis.onvoiceschanged = pickVoice;
+      pickVoice();
+    }
+
+    function browserSpeak(text) {
+      return new Promise((resolve) => {
+        if (!window.speechSynthesis || !text) { resolve(); return; }
+        speechSynthesis.cancel();
+        const utt = new SpeechSynthesisUtterance(text.slice(0, 300));
+        if (ttsVoice) utt.voice = ttsVoice;
+        utt.rate = 1.05;
+        utt.onend = resolve;
+        utt.onerror = resolve;
+        speechSynthesis.speak(utt);
+      });
+    }
+
+    // --- Main speak function: Kokoro -> browser fallback ---
+    async function speakText(text) {
+      if (!text) return;
+      // Server handles Kokoro TTS via afplay (prevents WASM blocking Chrome main thread)
+      // Just manage recognition pause to avoid mic picking up speaker audio
+      isSpeaking = true;
+      setState('speaking');
+      try { recognition.stop(); } catch (e) {}
+
+      // Estimate server TTS duration (~100ms per word) and pause recognition accordingly
+      const words = text.split(/\s+/).length;
+      const estimatedMs = Math.min(Math.max(words * 100, 1000), 8000);
+      await new Promise(resolve => setTimeout(resolve, estimatedMs));
+
+      isSpeaking = false;
+      restartCount = 0; // Reset so next restart is immediate
+
+      // Resume recognition after server TTS likely finished (200ms buffer)
+      setTimeout(() => {
+        if (!isProcessing) {
+          try { recognition.start(); } catch (e) {}
+        }
+      }, 200);
+    }
+
+    // ============================================================
+    // UI STATE
+    // ============================================================
+    function setState(state) {
+      $main.className = 'main state-' + state;
+    }
+
+    function showToast(msg, type = '') {
+      $toast.textContent = msg;
+      $toast.className = 'toast show ' + type;
+      setTimeout(() => { $toast.className = 'toast'; }, 3000);
+    }
+
+    // ============================================================
+    // HISTORY
+    // ============================================================
+    function addHistory(command, status = 'pending') {
+      const entry = {
+        command,
+        status,
+        time: Date.now(),
+        response: '',
+      };
+      history.unshift(entry);
+      if (history.length > MAX_HISTORY) history.pop();
+      saveHistory();
+      renderHistory();
+      return entry;
+    }
+
+    function updateLastHistory(updates) {
+      if (history.length > 0) {
+        Object.assign(history[0], updates);
+        saveHistory();
+        renderHistory();
+      }
+    }
+
+    function saveHistory() {
+      localStorage.setItem('capy-voice-history', JSON.stringify(history));
+    }
+
+    function renderHistory() {
+      if (history.length === 0) {
+        $historyList.innerHTML = '<div class="history-empty">No commands yet</div>';
+        return;
+      }
+      $historyList.innerHTML = history.map(h => {
+        const time = new Date(h.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        return `
+          <div class="history-item">
+            <div class="history-command">${escHtml(h.command)}</div>
+            <div class="history-meta">
+              <span>${time}</span>
+              <span class="history-status">
+                <span class="history-status-dot ${h.status}"></span>
+                ${h.status}
+              </span>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function escHtml(s) {
+      const d = document.createElement('div');
+      d.textContent = s;
+      return d.innerHTML;
+    }
+
+    document.getElementById('clearHistory').onclick = () => {
+      history = [];
+      saveHistory();
+      renderHistory();
+    };
+
+    // ============================================================
+    // COMMAND EXECUTION (SSE) - defined in overlay broadcast section below
+    // ============================================================
+    async function executeCommand(command) {
+      // Placeholder: overridden by the overlay broadcast patch at the end.
+      // This exists so other code can reference it before the patch runs.
+    }
+
+    // ============================================================
+    // WAKE WORD DETECTION
+    // ============================================================
+    function checkWakeWord(text) {
+      // 1. Regex matching
+      for (const pattern of WAKE_PATTERNS) {
+        const match = text.match(pattern);
+        if (match) {
+          const command = (match[1] || '').trim();
+          return { detected: true, command };
+        }
+      }
+
+      // 2. Fuzzy word-pair matching (handles Web Speech API mishearings)
+      const lower = text.toLowerCase().replace(/[^a-z\s]/g, '');
+      const words = lower.split(/\s+/).filter(w => w.length > 0);
+
+      for (let i = 0; i < words.length; i++) {
+        // Single-word blobs
+        for (const sw of SINGLE_WAKE) {
+          if (words[i] === sw || words[i].includes(sw)) {
+            const rest = words.slice(i + 1).join(' ');
+            return { detected: true, command: rest.trim() };
+          }
+        }
+        // Word pairs
+        if (i < words.length - 1) {
+          if (HEY_LIKE.includes(words[i]) && CAPY_LIKE.includes(words[i + 1])) {
+            const rest = words.slice(i + 2).join(' ');
+            return { detected: true, command: rest.trim() };
+          }
+        }
+        // 3-word patterns (e.g., "take a happy" -> skip first word)
+        if (i < words.length - 2) {
+          if (HEY_LIKE.includes(words[i + 1]) && CAPY_LIKE.includes(words[i + 2])) {
+            const rest = words.slice(i + 3).join(' ');
+            return { detected: true, command: rest.trim() };
+          }
+        }
+      }
+
+      return { detected: false, command: '' };
+    }
+
+    function activate(command) {
+      isAwake = true;
+      playActivation();
+
+      if (command && command.length > 2) {
+        // Command was in the same utterance as wake word
+        executeCommand(command);
+        isAwake = false;
+      } else {
+        // Wait for next utterance
+        setState('activated');
+        $wakeLabel.textContent = 'Listening...';
+        $transcript.textContent = '';
+
+        clearTimeout(awakeTimer);
+        awakeTimer = setTimeout(() => {
+          if (isAwake && !isProcessing) {
+            isAwake = false;
+            setState('listening');
+            $wakeLabel.textContent = 'Say "Hey Capy" to start';
+            $transcript.textContent = '';
+            showToast('Timed out - say "Hey Capy" again', 'error');
+          }
+        }, COMMAND_TIMEOUT);
+      }
+    }
+
+    // ============================================================
+    // WEB SPEECH API
+    // ============================================================
+    function initSpeech() {
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+      if (!SpeechRecognition) {
+        document.getElementById('unsupported').style.display = 'block';
+        document.querySelector('.app').style.display = 'none';
+        return;
+      }
+
+      recognition = new SpeechRecognition();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = 'en-US';
+      recognition.maxAlternatives = 1;
+
+      recognition.onstart = () => {
+        restartCount = 0;
+        $micStatus.textContent = 'Mic: Active';
+        if (!isProcessing && !isAwake) {
+          setState('listening');
+          $wakeLabel.textContent = 'Say "Hey Capy" to start';
+        }
+      };
+
+      recognition.onresult = (e) => {
+        // Ignore all speech input while TTS is playing (prevents mic feedback loop)
+        if (isSpeaking) return;
+
+        let interimTranscript = '';
+        let finalTranscript = '';
+
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const text = e.results[i][0].transcript;
+          if (e.results[i].isFinal) {
+            finalTranscript += text;
+          } else {
+            interimTranscript += text;
+          }
+        }
+
+        // Show interim results
+        if (!isProcessing) {
+          if (interimTranscript) {
+            $transcript.innerHTML = `<span class="interim">${escHtml(interimTranscript)}</span>`;
+          }
+          if (finalTranscript) {
+            $transcript.textContent = finalTranscript;
+          }
+        }
+
+        // Check for wake word in any transcript
+        const fullText = (finalTranscript || interimTranscript).toLowerCase();
+
+        if (!isAwake && !isProcessing) {
+          const wake = checkWakeWord(fullText);
+          if (wake.detected) {
+            activate(wake.command);
+            return;
+          }
+        }
+
+        // If awake and got final transcript, that's the command
+        if (isAwake && !isProcessing && finalTranscript) {
+          clearTimeout(awakeTimer);
+          isAwake = false;
+          const cmd = finalTranscript.trim();
+          if (cmd.length > 2) {
+            executeCommand(cmd);
+          }
+        }
+      };
+
+      recognition.onerror = (e) => {
+        console.warn('[Speech] Error:', e.error);
+        if (e.error === 'not-allowed') {
+          $micStatus.textContent = 'Mic: Denied';
+          $statusDot.className = 'status-dot offline';
+          $statusText.textContent = 'Microphone access denied';
+          showToast('Please allow microphone access and reload', 'error');
+          return;
+        }
+        if (e.error === 'no-speech') {
+          // Normal — reset counter so next restart is immediate
+          restartCount = 0;
+          return;
+        }
+        if (e.error === 'network' || e.error === 'aborted') {
+          // Transient — fast restart (100ms)
+          restartCount = 0;
+          setTimeout(() => {
+            if (micMutedLocal) return;
+            try { recognition.start(); } catch (e) {}
+          }, 100);
+          return;
+        }
+        restartRecognition();
+      };
+
+      recognition.onend = () => {
+        // Don't auto-restart while TTS is playing (prevents mic feedback)
+        if (isSpeaking) return;
+        restartRecognition();
+      };
+
+      recognition.start();
+    }
+
+    function restartRecognition() {
+      // Don't restart if mic is muted from overlay
+      if (micMutedLocal) return;
+      restartCount++;
+      // Fast restart: 200ms base, max 1s (was 500ms base, 5s max)
+      const delay = Math.min(restartCount * 200, 1000);
+      setTimeout(() => {
+        if (micMutedLocal) return; // Re-check after delay
+        try {
+          recognition.start();
+        } catch (e) {
+          // Already started, ignore
+        }
+      }, delay);
+    }
+
+    // ============================================================
+    // MANUAL ACTIVATION (click orb)
+    // ============================================================
+    $orb.addEventListener('click', () => {
+      // Resume audio context on user gesture
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+
+      if (isProcessing) return;
+      if (isAwake) return;
+      activate('');
+    });
+
+    // ============================================================
+    // SERVER STATUS CHECK
+    // ============================================================
+    async function checkServer() {
+      try {
+        const res = await fetch(`${API_BASE}/voice/status`, {
+          headers: { 'Authorization': `Bearer ${TOKEN}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          $statusDot.className = 'status-dot';
+          const ttsEngine = kokoroReady ? 'Kokoro' : 'Browser';
+          $statusText.textContent = `Server online | TTS: ${ttsEngine}`;
+          return true;
+        }
+      } catch (e) {}
+      $statusDot.className = 'status-dot offline';
+      $statusText.textContent = 'Server offline';
+      return false;
+    }
+
+    // ============================================================
+    // INIT
+    // ============================================================
+    renderHistory();
+    checkServer();
+    setInterval(checkServer, 30000);
+
+    // Check mic mute state before starting speech (prevents starting recognition if muted)
+    fetch(`${API_BASE}/voice/mic/status`, {
+      headers: { 'Authorization': `Bearer ${TOKEN}` },
+    }).then(r => r.json()).then(d => {
+      micMutedLocal = d.muted;
+      if (d.muted) {
+        $micStatus.textContent = 'Mic: Muted';
+        $statusDot.className = 'status-dot warning';
+      }
+    }).catch(() => {});
+
+    initSpeech();
+
+    // Load Kokoro TTS in background (takes ~30s, falls back to browser TTS until ready)
+    // initKokoro(); // Disabled: server-side Kokoro handles TTS via afplay
+
+    // ============================================================
+    // OVERLAY BROADCAST (BroadcastChannel to voice-overlay.html)
+    // ============================================================
+    let overlayChannel = new BroadcastChannel('capy-voice');
+    let overlayWindow = null;
+
+    // PROOF (Event Deduplication — Dual Source Problem):
+    //   The server emits step/done/error/command_start events via emitOverlayEvent() in onStep callback.
+    //   If broadcast() also POSTs these same event types to /voice/overlay/push, the native overlay
+    //   receives EACH event TWICE: once from server, once from browser relay.
+    //   Solution: broadcastLocal() sends ONLY to BroadcastChannel (browser popup).
+    //   broadcast() sends to BOTH BroadcastChannel AND server relay.
+    //   Events already emitted server-side (step/done/error/command_start) use broadcastLocal().
+    //   Events originating only in browser (transcript/wake/state/heartbeat/idle) use broadcast().
+    //   QED: Each event is delivered exactly once to each consumer.
+
+    function broadcastLocal(msg) {
+      // BroadcastChannel only: for browser-based overlay popup (same-origin, instant)
+      try { overlayChannel.postMessage(msg); } catch (e) {}
+    }
+
+    function broadcast(msg) {
+      // BroadcastChannel: for browser-based overlay popup
+      broadcastLocal(msg);
+
+      // Server relay: for native macOS overlay (SSE via /voice/overlay/push)
+      // Only used for events that the server does NOT already emit:
+      //   transcript, wake, state, heartbeat, idle
+      fetch(`${API_BASE}/voice/overlay/push`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(msg),
+      }).catch(() => {}); // Silent fail — overlay is non-critical
+    }
+
+    // Heartbeat so overlay knows we're alive
+    setInterval(() => {
+      const state = $main.className.replace('main state-', '');
+      broadcast({ type: 'heartbeat', state });
+    }, 5000);
+
+    // Listen for overlay messages (pings + mic toggle)
+    function handleOverlayMessage(e) {
+      if (!e.data) return;
+      if (e.data.type === 'overlay_connected' || e.data.type === 'overlay_ping') {
+        const state = $main.className.replace('main state-', '');
+        broadcast({ type: 'heartbeat', state });
+      }
+      // Mic mute/unmute from overlay
+      if (e.data.type === 'mic_muted') applyMicMute(true);
+      if (e.data.type === 'mic_unmuted') applyMicMute(false);
+    }
+    overlayChannel.onmessage = handleOverlayMessage;
+
+    // Recreate BroadcastChannel on tab resume (Chrome suspends background tabs)
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+            try { overlayChannel.close(); } catch(e) {}
+            overlayChannel = new BroadcastChannel('capy-voice');
+            overlayChannel.onmessage = handleOverlayMessage;
+        }
+    });
+
+    // ============================================================
+    // MIC MUTE — controlled from overlay toggle button
+    // ============================================================
+    function applyMicMute(muted) {
+      if (micMutedLocal === muted) return;
+      micMutedLocal = muted;
+      if (muted) {
+        try { recognition.stop(); } catch (e) {}
+        $micStatus.textContent = 'Mic: Muted';
+        $statusDot.className = 'status-dot warning';
+        console.log('[Voice] Mic MUTED by overlay');
+      } else {
+        try { recognition.start(); } catch (e) {}
+        $micStatus.textContent = 'Mic: Active';
+        $statusDot.className = 'status-dot';
+        console.log('[Voice] Mic UNMUTED by overlay');
+      }
+    }
+
+    // Poll mic status every 3s for sync (covers native overlay path)
+    setInterval(async () => {
+      try {
+        const res = await fetch(`${API_BASE}/voice/mic/status`, {
+          headers: { 'Authorization': `Bearer ${TOKEN}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          applyMicMute(data.muted);
+        }
+      } catch (e) {}
+    }, 3000);
+
+    // Launch overlay popup
+    document.getElementById('overlayBtn').onclick = () => {
+      if (overlayWindow && !overlayWindow.closed) {
+        overlayWindow.focus();
+        return;
+      }
+      const left = screen.availWidth - 380;
+      overlayWindow = window.open(
+        `${API_BASE}/voice/overlay?token=${TOKEN}`,
+        'capy-overlay',
+        `width=360,height=480,top=40,left=${left},resizable=yes,scrollbars=no,toolbar=no,menubar=no,location=no,status=no`
+      );
+    };
+
+    // ============================================================
+    // PATCH: Broadcast all state changes to overlay
+    // ============================================================
+    const _origSetState = setState;
+    setState = function(state) {
+      _origSetState(state);
+      broadcast({ type: 'state', state });
+    };
+
+    // Patch recognition to broadcast transcripts
+    const _origOnResult = recognition ? recognition.onresult : null;
+    if (recognition && _origOnResult) {
+      recognition.onresult = function(e) {
+        _origOnResult.call(recognition, e);
+
+        // Also broadcast to overlay
+        if (isSpeaking) return;
+        let interim = '', final = '';
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const text = e.results[i][0].transcript;
+          if (e.results[i].isFinal) final += text;
+          else interim += text;
+        }
+        if (interim || final) {
+          broadcast({ type: 'transcript', interim, final });
+        }
+      };
+    }
+
+    // Patch activate to broadcast wake
+    const _origActivate = activate;
+    activate = function(command) {
+      broadcast({ type: 'wake', command });
+      _origActivate(command);
+    };
+
+    // Patch executeCommand to broadcast command start, steps, and result
+    const _origExecuteCommand = executeCommand;
+    executeCommand = async function(command) {
+      if (isProcessing) return;
+      isProcessing = true;
+      // broadcastLocal: server already emits command_start via emitOverlayEvent()
+      broadcastLocal({ type: 'command_start', command });
+
+      setState('processing');
+      $transcript.innerHTML = `<span>"${escHtml(command)}"</span>`;
+      $responseText.textContent = '';
+
+      const entry = addHistory(command, 'pending');
+
+      try {
+        const res = await fetch(`${API_BASE}/voice/command/stream`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${TOKEN}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ command, maxIterations: 500, tts: false }),
+        });
+
+        if (!res.ok) throw new Error(`Server error: ${res.status}`);
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let stepNum = 0;
+        let isChat = false;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop();
+
+          for (const line of lines) {
+            if (!line.startsWith('data: ')) continue;
+            try {
+              const data = JSON.parse(line.slice(6));
+
+              // Detect conversational fast-path from server
+              if (data.type === 'start' && data.conversational) {
+                isChat = true;
+                $wakeLabel.textContent = 'Thinking...';
+                $stepsIndicator.style.display = 'none';
+              } else if (data.type === 'start') {
+                $wakeLabel.textContent = 'Working on it...';
+                $stepsIndicator.style.display = 'flex';
+                $stepCount.textContent = 'Step 0';
+                $stepAction.textContent = 'starting';
+              }
+
+              if (data.type === 'step') {
+                stepNum++;
+                $stepCount.textContent = `Step ${stepNum}`;
+                $stepAction.textContent = data.tool || data.action || '...';
+                // broadcastLocal: server already emits step via emitOverlayEvent() in onStep
+                broadcastLocal({ type: 'step', tool: data.tool || data.action, description: data.input || data.description || '' });
+              }
+
+              if (data.type === 'done') {
+                if (data.success) {
+                  playCompletion();
+                  $wakeLabel.textContent = isChat ? '' : 'Done';
+                  if (data.finalText) {
+                    $responseText.textContent = data.finalText.slice(0, 300);
+                    speakText(data.finalText.slice(0, 200));
+                  } else if (!isChat) {
+                    speakText('Done');
+                  }
+                  updateLastHistory({ status: 'success', response: data.finalText || '' });
+                  // broadcastLocal: server already emits done via emitOverlayEvent()
+                  broadcastLocal({ type: 'done', success: true, finalText: data.finalText || '' });
+                } else {
+                  playError();
+                  $wakeLabel.textContent = data.error || 'Task incomplete';
+                  speakText(data.error || 'Task incomplete');
+                  updateLastHistory({ status: 'error', response: data.error || 'incomplete' });
+                  // broadcastLocal: server already emits done via emitOverlayEvent()
+                  broadcastLocal({ type: 'done', success: false, error: data.error || 'Task incomplete' });
+                }
+              }
+
+              if (data.type === 'error') {
+                setState('error');
+                playError();
+                $wakeLabel.textContent = 'Error';
+                $responseText.textContent = data.error || 'Unknown error';
+                updateLastHistory({ status: 'error', response: data.error || '' });
+                // broadcastLocal: server already emits error via emitOverlayEvent()
+                broadcastLocal({ type: 'error', error: data.error || 'Unknown error' });
+              }
+            } catch (e) {}
+          }
+        }
+      } catch (err) {
+        setState('error');
+        playError();
+        $wakeLabel.textContent = 'Connection error';
+        $responseText.textContent = err.message;
+        updateLastHistory({ status: 'error', response: err.message });
+        // Client-side error (connection failure) — not emitted by server, use broadcastLocal
+        broadcastLocal({ type: 'error', error: err.message });
+      }
+
+      // Return to idle after TTS finishes
+      const returnToIdle = () => {
+        if (isSpeaking) { setTimeout(returnToIdle, 500); return; }
+        setTimeout(() => {
+          if (!isAwake) {
+            setState('listening');
+            $wakeLabel.textContent = 'Say "Hey Capy" to start';
+            $transcript.textContent = '';
+            $responseText.textContent = '';
+            $stepsIndicator.style.display = 'none';
+            broadcast({ type: 'idle' });
+          }
+          isProcessing = false;
+        }, 2000);
+      };
+      returnToIdle();
+    };
+  </script>
+</body>
+</html>
+

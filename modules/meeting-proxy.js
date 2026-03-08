@@ -65,6 +65,20 @@ let kokoroLoadPromise = null;
 
 // Default male voice for meetings
 const KOKORO_VOICE = 'am_michael';  // Michael — best male American voice
+// Qwen3-TTS voice cloning server (runs on port 7891)
+const QWEN3_TTS_URL = 'http://localhost:7891';
+let qwen3Available = false;
+
+// Check Qwen3 TTS availability on startup
+async function checkQwen3() {
+  try {
+    const res = await fetch(QWEN3_TTS_URL + '/health', { signal: AbortSignal.timeout(3000) });
+    const d = await res.json();
+    qwen3Available = d.model_ready === true;
+    console.log('[Proxy] Qwen3-TTS:', qwen3Available ? 'available' : 'not ready');
+  } catch { qwen3Available = false; }
+}
+
 
 async function initKokoro() {
   if (kokoroReady) return;
@@ -146,6 +160,8 @@ class ProxySession {
     this.userInstructions = options.instructions || '';
     this.userName = options.userName || 'Nivesh';
     this.kokoroVoice = options.voice || KOKORO_VOICE;
+    this.ttsEngine = options.ttsEngine || 'kokoro'; // 'kokoro' or 'qwen3'
+    this.cloneVoice = options.cloneVoice || '';      // enrolled voice name for Qwen3 cloning
     this.whisperLang = options.language || 'auto'; // STT language: 'auto', 'en', 'hi', etc.
 
     // Mode: 'meeting' (default) or 'call' (WhatsApp/phone call)
@@ -736,6 +752,31 @@ ${recentResponses ? '- Your recent responses (DO NOT repeat yourself): ' + recen
   }
 
   // ============================================================
+
+  // Qwen3-TTS: Generate WAV via local HTTP server (voice cloning)
+  async generateQwen3WAV(text, wavFile) {
+    const body = { text, speed: 1.0 };
+    if (this.cloneVoice) {
+      body.clone_voice = this.cloneVoice;
+    } else {
+      body.voice = 'Vivian'; // default preset
+    }
+    const res = await fetch(QWEN3_TTS_URL + '/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(90000), // 90s timeout for cloning
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error('Qwen3 TTS failed: ' + (err.error || res.status));
+    }
+    const buffer = Buffer.from(await res.arrayBuffer());
+    fs.writeFileSync(wavFile, buffer);
+    const elapsed = res.headers.get('X-TTS-Elapsed') || '?';
+    console.log('[Proxy] Qwen3 TTS generated: ' + wavFile + ' (' + elapsed + 's, clone=' + (this.cloneVoice || 'none') + ')');
+  }
+
   // TTS: Kokoro neural voice → WAV → BlackHole/speakers
   // ============================================================
 
@@ -755,8 +796,10 @@ ${recentResponses ? '- Your recent responses (DO NOT repeat yourself): ' + recen
     const wavFile = path.join(this.tmpDir, `tts-${Date.now()}.wav`);
 
     try {
-      // Generate WAV with Kokoro TTS
-      if (kokoroReady && kokoroTTS) {
+      // Generate WAV — choose engine based on config
+      if (this.ttsEngine === 'qwen3' && qwen3Available) {
+        await this.generateQwen3WAV(clean, wavFile);
+      } else if (kokoroReady && kokoroTTS) {
         const result = await kokoroTTS.generate(clean, {
           voice: this.kokoroVoice,
           speed: 1.0,
@@ -780,16 +823,16 @@ ${recentResponses ? '- Your recent responses (DO NOT repeat yourself): ' + recen
         try {
           // Route to BlackHole via sox CoreAudio backend → meeting microphone
           await this.playToDevice(wavFile, 'BlackHole 2ch');
-          device = 'BlackHole (Kokoro)';
+          device = `BlackHole (${this.ttsEngine === 'qwen3' ? 'Qwen3' : 'Kokoro'})`;
         } catch (bhErr) {
           // BlackHole installed but not active (needs reboot) — fall back to speakers
           console.log('[Proxy] BlackHole playback failed, falling back to speakers:', bhErr.message);
           await this.playToSpeakers(wavFile);
-          device = 'speakers (Kokoro, BlackHole fallback)';
+          device = `speakers (${this.ttsEngine === 'qwen3' ? 'Qwen3' : 'Kokoro'}, BlackHole fallback)`;
         }
       } else {
         await this.playToSpeakers(wavFile);
-        device = 'speakers (Kokoro)';
+        device = `speakers (${this.ttsEngine === 'qwen3' ? 'Qwen3' : 'Kokoro'})`;
       }
     } catch (err) {
       console.error('[Proxy] TTS error:', err.message);
@@ -1328,10 +1371,18 @@ function mountMeetingProxyRoutes(app) {
 
   // Start loading Kokoro TTS in background (don't block server startup)
   initKokoro();
+  checkQwen3();
 
   // -----------------------------------------------------------
   // START PROXY
   // -----------------------------------------------------------
+
+  // Qwen3 TTS health check
+  app.get("/mproxy/tts-health", async (req, res) => {
+    await checkQwen3();
+    res.json({ kokoro: kokoroReady, qwen3: qwen3Available, qwen3Url: QWEN3_TTS_URL });
+  });
+
   app.post('/mproxy/start', async (req, res) => {
     if (!soxAvailable) {
       return res.status(500).json({ error: 'sox not installed' });
@@ -1353,6 +1404,8 @@ function mountMeetingProxyRoutes(app) {
       instructions: req.body.instructions || '',
       userName: req.body.userName || 'Nivesh',
       voice: req.body.voice || KOKORO_VOICE,
+      ttsEngine: req.body.ttsEngine || 'kokoro',
+      cloneVoice: req.body.cloneVoice || '',
       autoPilot: req.body.autoPilot || false,
       language: req.body.language || 'auto',
       contextMeetingIds: req.body.contextMeetingIds || null,
@@ -1370,6 +1423,9 @@ function mountMeetingProxyRoutes(app) {
       autoPilot: activeProxy.autoPilot,
       blackhole: activeProxy.blackholeAvailable,
       kokoro: kokoroReady,
+      qwen3: qwen3Available,
+      ttsEngine: activeProxy.ttsEngine,
+      cloneVoice: activeProxy.cloneVoice || null,
       voice: activeProxy.kokoroVoice,
       meetingContext: !!activeProxy.meetingContext,
       contactName: activeProxy.contactName || undefined,
@@ -1407,6 +1463,9 @@ function mountMeetingProxyRoutes(app) {
       pendingResponse: activeProxy.pendingResponse ? activeProxy.pendingResponse.text : null,
       blackhole: activeProxy.blackholeAvailable,
       kokoro: kokoroReady,
+      qwen3: qwen3Available,
+      ttsEngine: activeProxy.ttsEngine,
+      cloneVoice: activeProxy.cloneVoice || null,
       voice: activeProxy.kokoroVoice,
       recentContext: activeProxy.getRecentContext().slice(-500),
       // Streaming pipeline status

@@ -1,0 +1,6 @@
+.venv/
+models/
+tmp_tts/
+__pycache__/
+*.pyc
+voices/*.wav

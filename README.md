@@ -52,3 +52,12 @@ HappyCapy (browser) --> Cloudflare Tunnel --> Capy Bridge (your Mac)
 - Dangerous commands blocked
 - File access scoped to home directory
 - HTTPS via Cloudflare Tunnel
+
+---
+
+## Keywords
+
+> *For the search engines and the curious humans who find things by typing random words*
+
+Mac remote control, AI bridge server, macOS remote access, Cloudflare tunnel server, remote terminal, AI agent bridge, HappyCapy bridge, secure remote access, Mac automation server, local bridge server, AI desktop control, remote coding, developer remote tools, SSH alternative
+

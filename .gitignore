@@ -2,3 +2,53 @@ node_modules/
 .env
 *.log
 .DS_Store
+
+# Runtime state
+.token
+.tunnel-url
+.tunnel.pid
+.server.pid
+.callback-url
+CONNECTION_INFO.txt
+
+# Databases (runtime)
+brain/brain.db
+brain/brain.db-shm
+brain/brain.db-wal
+brain/errors.jsonl
+brain/history.jsonl
+brain/usage.jsonl
+memory.db
+speaker-profiles.json
+/tmp/capy-scheduler.db
+
+# Build artifacts
+CapyOverlayV2/build/
+__pycache__/
+
+# Backup files
+*.bak
+*.bak-*
+*.backup-*
+*.pre-*
+modules/*.bak*
+modules/*.pre-*
+server.js.pre-*
+server.js.showui-bak
+server.js.bak-*
+run-forever.sh.bak-*
+capy-voice.js.backup-*
+capy-voice.js.bak
+modules/backup-pre-*/
+
+# Forged tools (runtime-generated)
+forged-tools/
+
+# Temporary patch files
+tmp/
+
+# One-off deploy/fix scripts
+deploy-*.js
+fix-*.js
+apply-patches.js
+patch-*.js

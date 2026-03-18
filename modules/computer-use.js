@@ -31,12 +31,160 @@ const { execSync, spawn, execFile } = require('child_process');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
-const { TrajectoryGraph, listTrajectories, TRAJECTORY_DIR } = require('./trajectory');
+const { TrajectoryGraph, listTrajectories, loadTrajectory, TRAJECTORY_DIR } = require('./trajectory');
 const { getRelevantContext, learnFromTrajectory } = require('./learning');
+const http = require('http');
+const axg = require('./ax-grounding');
+const inputBridge = require('./input-bridge');
 
 const SCREENSHOT_DIR = '/tmp/capy-screenshots';
 const MAX_IMAGE_BYTES = 4.5 * 1024 * 1024; // 4.5MB - safely under Claude's 5MB limit
 try { fs.mkdirSync(SCREENSHOT_DIR, { recursive: true }); } catch (e) {}
+
+// --- ShowUI-2B Grounding Worker ---
+// Persistent Python child process for sub-second coordinate refinement
+// Protocol: stdin/stdout JSON lines. Model stays warm in memory (~2.5GB).
+const SHOWUI_ENABLED = process.env.SHOWUI_ENABLED !== '0';
+let _showuiProc = null;
+let _showuiReady = false;
+let _showuiCallbacks = {};
+let _showuiBuffer = '';
+let _showuiStats = { queries: 0, refined: 0, totalMs: 0, failures: 0 };
+
+function _startShowUI() {
+  if (_showuiProc && !_showuiProc.killed) return;
+  if (!SHOWUI_ENABLED) return;
+  const workerPath = path.join(__dirname, '..', 'showui-worker.py');
+  if (!fs.existsSync(workerPath)) {
+    console.log('[ShowUI] Worker not found: ' + workerPath);
+    return;
+  }
+  console.log('[ShowUI] Starting worker: ' + workerPath);
+  try {
+    _showuiProc = spawn('/opt/homebrew/bin/python3.11', ['-u', workerPath], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, PYTHONUNBUFFERED: '1' },
+    });
+    console.log('[ShowUI] Worker spawned, PID: ' + (_showuiProc.pid || 'unknown'));
+  } catch (spawnErr) {
+    console.log('[ShowUI] Failed to spawn worker: ' + spawnErr.message);
+    _showuiProc = null;
+    return;
+  }
+  _showuiProc.stdout.on('data', (data) => {
+    _showuiBuffer += data.toString();
+    const lines = _showuiBuffer.split('\n');
+    _showuiBuffer = lines.pop();
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.type === 'ready') {
+          console.log('[ShowUI] Worker ready (PID: ' + (_showuiProc ? _showuiProc.pid : '?') + ')');
+        } else if (msg.type === 'model_loaded') {
+          _showuiReady = true;
+          console.log('[ShowUI] Model loaded and warm - refinement ACTIVE');
+        } else if (msg.type === 'model_error') {
+          console.log('[ShowUI] Model load FAILED: ' + (msg.error || 'unknown'));
+        } else if (msg.id && _showuiCallbacks[msg.id]) {
+          _showuiCallbacks[msg.id](msg);
+          delete _showuiCallbacks[msg.id];
+        }
+      } catch (e) {
+        console.log('[ShowUI] stdout parse error: ' + e.message + ' line: ' + line.slice(0, 100));
+      }
+    }
+  });
+  _showuiProc.stderr.on('data', (d) => {
+    const s = d.toString().trim();
+    if (s) console.log('[ShowUI] ' + s);
+  });
+  _showuiProc.on('exit', (exitCode) => {
+    console.log('[ShowUI] Worker exited with code ' + exitCode);
+    _showuiProc = null;
+    _showuiReady = false;
+    // Auto-retry after 5 seconds if enabled
+    if (SHOWUI_ENABLED) {
+      console.log('[ShowUI] Will auto-restart worker in 5s...');
+      setTimeout(() => _startShowUI(), 5000);
+    }
+  });
+  _showuiProc.on('error', (err) => {
+    console.log('[ShowUI] Worker spawn error: ' + err.message);
+    _showuiProc = null;
+  });
+}
+
+/**
+ * Query ShowUI-2B for element coordinates.
+ * @param {string} imagePath - Path to screenshot
+ * @param {string} query - Element description (e.g. "the submit button")
+ * @param {number} timeoutMs - Max wait time
+ * @returns {Promise<{coords: [number,number], pixels: [number,number], elapsed_ms: number}|null>}
+ */
+function queryShowUI(imagePath, query, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    if (!SHOWUI_ENABLED || !_showuiProc || _showuiProc.killed) {
+      _startShowUI();
+      if (!_showuiProc) { resolve(null); return; }
+    }
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const timer = setTimeout(() => {
+      delete _showuiCallbacks[id];
+      _showuiStats.failures++;
+      resolve(null);
+    }, timeoutMs);
+    _showuiCallbacks[id] = (msg) => {
+      clearTimeout(timer);
+      if (msg.error) {
+        _showuiStats.failures++;
+        resolve(null);
+      } else {
+        resolve(msg);
+      }
+    };
+    try {
+      _showuiProc.stdin.write(JSON.stringify({
+        id,
+        image: imagePath,
+        query,
+        screen_w: SCREEN_W,
+        screen_h: SCREEN_H,
+      }) + '\n');
+    } catch (e) {
+      clearTimeout(timer);
+      delete _showuiCallbacks[id];
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * Extract what Claude is trying to click from its reasoning text.
+ * @param {string} text - Claude's text before the tool_use
+ * @returns {string|null} - Element description for ShowUI query
+ */
+function extractClickTarget(text) {
+  if (!text || text.length < 5) return null;
+  // Pattern: "click on the X", "I'll click the X", "clicking the X"
+  const patterns = [
+    /(?:I'll|I will|Let me|I need to|I should|Going to|I'm going to)\s+click\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+to\s+|\s+in\s+order|\s+so\s+|\s+at\s+|\s+which|\.|,|$)/i,
+    /click(?:ing)?\s+(?:on\s+)?(?:the\s+)?["']([^"']+)["']/i,
+    /click(?:ing)?\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+button|\s+icon|\s+link|\s+tab|\s+menu|\s+field|\s+bar|\s+area|\s+at\s+|\.|,|\s*$)/i,
+  ];
+  for (const pat of patterns) {
+    const m = text.match(pat);
+    if (m && m[1] && m[1].trim().length > 2 && m[1].trim().length < 60) {
+      return m[1].trim();
+    }
+  }
+  return null;
+}
+
+// Start ShowUI worker eagerly so model is warm by first click
+if (SHOWUI_ENABLED) {
+  setTimeout(() => _startShowUI(), 1000);
+}
 
 // --- Macro recording hook (BUG-03 FIX) ---
 // Set by server.js to bridge computer-use actions into macro recorder
@@ -47,6 +195,24 @@ function _notifyMacroRecorder(action, params, result) {
     try { _macroRecorderHook(action, params, result); } catch (e) {}
   }
 }
+
+// ShowUI-2B: Pass click target description from agent loop to executeToolCall
+let _lastClickTarget = null;
+
+// PATCH: Navigation action detection for trajectory surprise suppression
+const _NAV_KEYS = new Set(['Return', 'Enter', 'return', 'enter']);
+function _isNavigationAction(action, input) {
+  if (!action) return false;
+  if (action === 'key' && input && _NAV_KEYS.has(String(input.text || '').trim())) return true;
+  if (action === 'type' && input && String(input.text || '').includes('\n')) return true;
+  if (action === 'left_click' && _lastClickTarget) {
+    const t = _lastClickTarget.toLowerCase();
+    if (t.includes('link') || t.includes('url') || t.includes('search') ||
+        t.includes('result') || t.includes('submit') || t.includes('navigate')) return true;
+  }
+  return false;
+}
+
 
 /**
  * Compress a JPEG file until it's under MAX_IMAGE_BYTES.
@@ -109,11 +275,11 @@ const MODELS = {
 };
 const DEFAULT_MODEL = 'sonnet';
 // Base escalation threshold. Actual threshold is adaptive:
-//   - Simple tasks (no plan or 1-2 steps): base threshold (4 iterations)
+//   - Simple tasks (no plan or 1-2 steps): base threshold (8 iterations)
 //   - Complex tasks (3+ plan steps): base + planSteps (more room for Sonnet)
 // Derivation: Sonnet needs ~2 iterations per simple step (action + verify).
 // For a 5-step plan, Sonnet needs ~10 iterations minimum. Escalating at 4 would be premature.
-const ESCALATION_THRESHOLD_BASE = 4;
+const ESCALATION_THRESHOLD_BASE = 8;
 const ANTHROPIC_MODEL = MODELS.opus.id; // For logging/display (legacy compat)
 
 // --- Screen dimensions (logical, macOS) ---
@@ -238,13 +404,25 @@ const ACTIONS = {
   screenshot(params = {}) {
     const filename = `screen-${Date.now()}.jpg`;
     const filepath = path.join(SCREENSHOT_DIR, filename);
-    let cmd = 'screencapture -x -C -t jpg';
+    let regionArgs = '';
     if (params.region && Array.isArray(params.region) && params.region.length === 4) {
       const [x1, y1, x2, y2] = params.region;
-      cmd += ` -R${x1},${y1},${x2 - x1},${y2 - y1}`;
+      regionArgs = `-R${x1},${y1},${x2 - x1},${y2 - y1}`;
     }
-    cmd += ` "${filepath}"`;
-    execSync(cmd, { timeout: 10000 });
+
+    // TCC FIX: Use capy-screenshot.sh helper that routes through Terminal.app
+    // when direct screencapture fails (node runs from launchd, not Terminal)
+    const helperPath = path.join(__dirname, '..', 'capy-screenshot.sh');
+    try {
+      execSync(`"${helperPath}" "${filepath}" "${regionArgs}"`, { timeout: 15000, stdio: 'pipe' });
+    } catch (err) {
+      const stderr = (err.stderr || '').toString().trim();
+      throw new Error(`screencapture failed: ${stderr || err.message}. Check Screen Recording permissions.`);
+    }
+
+    if (!fs.existsSync(filepath) || fs.statSync(filepath).size < 100) {
+      throw new Error('screencapture produced empty or missing file');
+    }
     // Resize to SCALED dimensions so Claude sees the same resolution it returns coordinates in
     try { execSync(`sips --resampleWidth ${SCALED_W} -s formatOptions 85 "${filepath}" 2>/dev/null`, { timeout: 10000, stdio: 'pipe' }); } catch (e) {}
     let stat = fs.statSync(filepath);
@@ -258,19 +436,26 @@ const ACTIONS = {
   },
 
   left_click(params) {
-    const [x, y] = params.coordinate;
+    let [x, y] = params.coordinate;
+    // PATCHED: AX snap -- correct coordinates to nearest accessible element
+    const _snap = axg.snap(x, y);
+    if (_snap.snapped) { x = _snap.x; y = _snap.y; }
     if (params.text) _pressModifier(params.text, 'down');
     _cliclick(`c:${Math.round(x)},${Math.round(y)}`);
     if (params.text) _pressModifier(params.text, 'up');
-    _showCursor('click', x, y, 'click');
-    return { action: 'left_click', coordinate: [x, y] };
+    _showCursor('click', x, y, _snap.snapped ? `AX:${_snap.element}` : 'click');
+    axg.invalidateCache(); // UI changed after click
+    return { action: 'left_click', coordinate: [x, y], axSnap: _snap.snapped ? _snap : undefined };
   },
 
   right_click(params) {
-    const [x, y] = params.coordinate;
+    let [x, y] = params.coordinate;
+    const _snap = axg.snap(x, y);
+    if (_snap.snapped) { x = _snap.x; y = _snap.y; }
     _cliclick(`rc:${Math.round(x)},${Math.round(y)}`);
-    _showCursor('right_click', x, y, 'right click');
-    return { action: 'right_click', coordinate: [x, y] };
+    _showCursor('right_click', x, y, _snap.snapped ? `AX:${_snap.element}` : 'right click');
+    axg.invalidateCache();
+    return { action: 'right_click', coordinate: [x, y], axSnap: _snap.snapped ? _snap : undefined };
   },
 
   middle_click(params) {
@@ -281,10 +466,13 @@ const ACTIONS = {
   },
 
   double_click(params) {
-    const [x, y] = params.coordinate;
+    let [x, y] = params.coordinate;
+    const _snap = axg.snap(x, y);
+    if (_snap.snapped) { x = _snap.x; y = _snap.y; }
     _cliclick(`dc:${Math.round(x)},${Math.round(y)}`);
-    _showCursor('click', x, y, 'dbl click');
-    return { action: 'double_click', coordinate: [x, y] };
+    _showCursor('click', x, y, _snap.snapped ? `AX:${_snap.element}` : 'dbl click');
+    axg.invalidateCache();
+    return { action: 'double_click', coordinate: [x, y], axSnap: _snap.snapped ? _snap : undefined };
   },
 
   triple_click(params) {
@@ -318,15 +506,16 @@ const ACTIONS = {
       }
       // Insert Return key between lines (not after last line)
       if (li < lines.length - 1) {
-        _osascript('tell application "System Events" to key code 36');
+        _cliclick('kp:return');  // PATCHED: cliclick instead of osascript (TCC fix)
         _sleep(10);
         totalLen += 1;
       }
     }
+    axg.invalidateCache();
     return { action: 'type', length: totalLen };
   },
 
-  // BUG-09 FIX (Phase 7): Validate key names, reject invalid ones
+    // PATCHED: Use cliclick kp:/kd:/ku: instead of osascript (fixes TCC keystroke permission)
   key(params) {
     const keyStr = params.text;
     const parts = keyStr.split('+').map(k => k.trim().toLowerCase());
@@ -334,60 +523,149 @@ const ACTIONS = {
     let mainKey = parts[parts.length - 1];
     for (let i = 0; i < parts.length - 1; i++) {
       const mod = parts[i];
-      if (['ctrl', 'control'].includes(mod)) modifiers.push('control down');
-      else if (['cmd', 'command', 'super'].includes(mod)) modifiers.push('command down');
-      else if (['shift'].includes(mod)) modifiers.push('shift down');
-      else if (['alt', 'option'].includes(mod)) modifiers.push('option down');
-      else if (MODIFIER_MAP[mod]) modifiers.push(`${mod} down`);
+      if (['ctrl', 'control'].includes(mod)) modifiers.push('ctrl');
+      else if (['cmd', 'command', 'super'].includes(mod)) modifiers.push('cmd');
+      else if (['shift'].includes(mod)) modifiers.push('shift');
+      else if (['alt', 'option'].includes(mod)) modifiers.push('alt');
+      else if (['fn'].includes(mod)) modifiers.push('fn');
       else {
-        return { action: 'key', text: keyStr, error: `Unknown modifier: "${mod}". Valid: ctrl, cmd, shift, alt, option` };
+        return { action: 'key', text: keyStr, error: `Unknown modifier: "${mod}". Valid: ctrl, cmd, shift, alt, option, fn` };
       }
     }
-    const keyCode = KEY_CODE_MAP[mainKey];
-    if (keyCode !== undefined) {
-      const using = modifiers.length ? ` using {${modifiers.join(', ')}}` : '';
-      _osascript(`tell application "System Events" to key code ${keyCode}${using}`);
+
+    // Map KEY_CODE_MAP names to cliclick kp: names
+    const CLICLICK_KEY_MAP = {
+      'return': 'return', 'enter': 'return', 'tab': 'tab',
+      'escape': 'esc', 'esc': 'esc',
+      'delete': 'delete', 'backspace': 'delete', 'forwarddelete': 'fwd-delete',
+      'space': 'space',
+      'up': 'arrow-up', 'down': 'arrow-down', 'left': 'arrow-left', 'right': 'arrow-right',
+      'home': 'home', 'end': 'end', 'pageup': 'page-up', 'pagedown': 'page-down',
+      'f1': 'f1', 'f2': 'f2', 'f3': 'f3', 'f4': 'f4', 'f5': 'f5', 'f6': 'f6',
+      'f7': 'f7', 'f8': 'f8', 'f9': 'f9', 'f10': 'f10', 'f11': 'f11', 'f12': 'f12',
+      'f13': 'f13', 'f14': 'f14', 'f15': 'f15', 'f16': 'f16',
+      'mute': 'mute', 'volume-up': 'volume-up', 'volume-down': 'volume-down',
+    };
+
+    const cliKey = CLICLICK_KEY_MAP[mainKey];
+
+    if (cliKey) {
+      // Named key: use cliclick kp: with optional modifiers via kd:/ku:
+      if (modifiers.length > 0) {
+        const modStr = modifiers.join(',');
+        _cliclick(`kd:${modStr} kp:${cliKey} ku:${modStr}`);
+      } else {
+        _cliclick(`kp:${cliKey}`);
+      }
     } else if (mainKey.length === 1) {
-      // Single character - safe to use keystroke
-      const using = modifiers.length ? ` using {${modifiers.join(', ')}}` : '';
-      _osascript(`tell application "System Events" to keystroke "${mainKey}"${using}`);
+      // Single character: use cliclick t: with optional modifiers
+      if (modifiers.length > 0) {
+        const modStr = modifiers.join(',');
+        const escaped = mainKey.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        _cliclick(`kd:${modStr} t:"${escaped}" ku:${modStr}`);
+      } else {
+        const escaped = mainKey.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        _cliclick(`t:"${escaped}"`);
+      }
     } else {
-      // Multi-char unknown key name - reject it (BUG-09 FIX)
-      return { action: 'key', text: keyStr, error: `Unknown key: "${mainKey}". Valid keys: ${Object.keys(KEY_CODE_MAP).join(', ')}` };
+      return { action: 'key', text: keyStr, error: `Unknown key: "${mainKey}". Valid named keys: ${Object.keys(CLICLICK_KEY_MAP).join(', ')}` };
     }
+    axg.invalidateCache();
     return { action: 'key', text: keyStr };
   },
 
-  // BUG-04 FIX: Real scroll using Python Quartz CGEvent (cliclick w: is WAIT not scroll)
+  // ROOT CAUSE 5 FIX: Smart scroll with pixel control, boundary detection, inertia wait
   scroll(params) {
     const [x, y] = params.coordinate || [SCREEN_W / 2, SCREEN_H / 2];
     const direction = params.scroll_direction || 'down';
     const amount = params.scroll_amount || 3;
+
     // Move mouse to scroll position first
     _cliclick(`m:${Math.round(x)},${Math.round(y)}`);
     _sleep(30);
-    // Use Python + Quartz CGEvent for REAL scroll wheel events
-    let deltaY = 0, deltaX = 0;
-    const scrollPixels = amount * 5;
-    if (direction === 'up') deltaY = scrollPixels;
-    else if (direction === 'down') deltaY = -scrollPixels;
-    else if (direction === 'left') deltaX = scrollPixels;
-    else if (direction === 'right') deltaX = -scrollPixels;
+
+    // --- PRE-SCROLL: Quick region hash for boundary detection ---
+    let preHash = null;
     try {
-      const pyScript = `import Quartz; e = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 2, ${deltaY}, ${deltaX}); Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)`;
-      execSync(`python3 -c '${pyScript}'`, { timeout: 5000, stdio: 'pipe' });
+      const cx = Math.round(SCREEN_W / 2 - 150);
+      const cy = Math.round(SCREEN_H / 2 - 150);
+      preHash = execSync(
+        `screencapture -x -t jpg -R${cx},${cy},300,300 /tmp/capy-scroll-pre.jpg && md5 -q /tmp/capy-scroll-pre.jpg`,
+        { timeout: 3000, stdio: 'pipe' }
+      ).toString().trim();
+    } catch(e) { /* non-fatal */ }
+
+    // --- SCROLL: Pixel-based for predictable behavior ---
+    // amount=1 → 150px, amount=3 → 450px (~half page), amount=5 → 750px
+    const scrollPx = Math.round(amount * 150);
+    let deltaY = 0, deltaX = 0;
+    if (direction === 'up') deltaY = scrollPx;
+    else if (direction === 'down') deltaY = -scrollPx;
+    else if (direction === 'left') deltaX = scrollPx;
+    else if (direction === 'right') deltaX = -scrollPx;
+
+    try {
+      // kCGScrollEventUnitPixel = 0 (precise pixel control, no momentum)
+      const pyScript = `import Quartz; e = Quartz.CGEventCreateScrollWheelEvent(None, 0, 2, ${deltaY}, ${deltaX}); Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)`;
+      execSync(`/opt/homebrew/bin/python3.11 -c '${pyScript}'`, { timeout: 5000, stdio: 'pipe' });
     } catch (scrollErr) {
-      // Fallback: AppleScript scroll (less precise but works)
-      console.warn(`[Scroll] Python Quartz failed, using AppleScript fallback: ${scrollErr.message}`);
+      // Fallback: line-based scroll (works in more apps but less predictable)
+      console.warn(`[Scroll] Pixel scroll failed, trying line-based fallback: ${scrollErr.message}`);
       try {
-        if (direction === 'up' || direction === 'down') {
-          const dir = direction === 'up' ? -amount : amount;
-          _osascript(`tell application "System Events" to scroll area 1 of (first process whose frontmost is true) by ${dir}`);
-        }
-      } catch (e) {}
+        const lineAmt = amount * 5;
+        let dY = 0, dX = 0;
+        if (direction === 'up') dY = lineAmt;
+        else if (direction === 'down') dY = -lineAmt;
+        else if (direction === 'left') dX = lineAmt;
+        else if (direction === 'right') dX = -lineAmt;
+        const pyScript2 = `import Quartz; e = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 2, ${dY}, ${dX}); Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)`;
+        execSync(`/opt/homebrew/bin/python3.11 -c '${pyScript2}'`, { timeout: 5000, stdio: 'pipe' });
+      } catch (e2) {
+        // Last resort: AppleScript
+        try {
+          if (direction === 'up' || direction === 'down') {
+            const dir = direction === 'up' ? -amount : amount;
+            _osascript(`tell application "System Events" to scroll area 1 of (first process whose frontmost is true) by ${dir}`);
+          }
+        } catch (e3) { console.warn('[Scroll] All scroll methods failed'); }
+      }
     }
+
+    // --- INERTIA WAIT: Let scroll render and momentum settle ---
+    // execSync sleep because _sleep() caps at 100ms
+    try { execSync('sleep 0.4', { timeout: 2000 }); } catch(e) {}
+
+    // --- POST-SCROLL: Boundary detection via region hash comparison ---
+    let atBoundary = false;
+    if (preHash) {
+      try {
+        const cx = Math.round(SCREEN_W / 2 - 150);
+        const cy = Math.round(SCREEN_H / 2 - 150);
+        const postHash = execSync(
+          `screencapture -x -t jpg -R${cx},${cy},300,300 /tmp/capy-scroll-post.jpg && md5 -q /tmp/capy-scroll-post.jpg`,
+          { timeout: 3000, stdio: 'pipe' }
+        ).toString().trim();
+        if (preHash === postHash) {
+          atBoundary = true;
+          console.log(`[Scroll] Boundary detected: screen unchanged after scroll ${direction} (amount=${amount})`);
+        }
+      } catch(e) { /* non-fatal */ }
+    }
+
     _showCursor('scroll', x, y, `scroll ${direction}`);
-    return { action: 'scroll', coordinate: [x, y], direction, amount };
+
+    const result = {
+      action: 'scroll',
+      coordinate: [x, y],
+      direction,
+      amount,
+      pixels_scrolled: atBoundary ? 0 : scrollPx,
+      at_boundary: atBoundary,
+    };
+    if (atBoundary) {
+      result.boundary_message = `Cannot scroll ${direction} further - already at the ${direction === 'down' || direction === 'right' ? 'bottom/end' : 'top/start'} of the content.`;
+    }
+    return result;
   },
 
   left_click_drag(params) {
@@ -462,6 +740,29 @@ const KEY_CODE_MAP = {
   '5': 23, '6': 22, '7': 26, '8': 28, '9': 25,
 };
 
+// PATCH: cliclick key-press map (bypasses TCC/osascript restriction)
+const CLICLICK_KEY_MAP = {
+  'return': 'return', 'enter': 'enter', 'tab': 'tab', 'escape': 'esc', 'esc': 'esc',
+  'space': 'space', 'delete': 'delete', 'backspace': 'delete',
+  'forwarddelete': 'fwd-delete', 'fwd-delete': 'fwd-delete',
+  'home': 'home', 'end': 'end', 'pageup': 'page-up', 'pagedown': 'page-down',
+  'up': 'arrow-up', 'down': 'arrow-down', 'left': 'arrow-left', 'right': 'arrow-right',
+  'f1': 'f1', 'f2': 'f2', 'f3': 'f3', 'f4': 'f4', 'f5': 'f5', 'f6': 'f6',
+  'f7': 'f7', 'f8': 'f8', 'f9': 'f9', 'f10': 'f10', 'f11': 'f11', 'f12': 'f12',
+  'f13': 'f13', 'f14': 'f14', 'f15': 'f15', 'f16': 'f16',
+  'volumeup': 'volume-up', 'volumedown': 'volume-down', 'mute': 'mute',
+};
+
+// PATCH: Map modifier names to cliclick kd:/ku: names
+const CLICLICK_MOD_MAP = {
+  'ctrl': 'ctrl', 'control': 'ctrl',
+  'cmd': 'cmd', 'command': 'cmd', 'super': 'cmd',
+  'shift': 'shift',
+  'alt': 'alt', 'option': 'alt',
+  'fn': 'fn',
+};
+
+
 const MODIFIER_MAP = {
   shift: 56, control: 59, ctrl: 59, option: 58, alt: 58, command: 55, cmd: 55, super: 55,
 };
@@ -471,7 +772,35 @@ const MODIFIER_MAP = {
 // ============================================================
 
 function _cliclick(args) {
-  execSync(`cliclick ${args}`, { timeout: 5000, stdio: 'pipe' });
+  // [InputBridge] Route keyboard through TCC-safe daemon; mouse passes through
+  const _a = args.trim();
+  if (_a.startsWith("t:") && !_a.includes("kd:")) {
+    const m = _a.match(/^t:"(.*)"$/);
+    if (m) { inputBridge.type(m[1].replace(/\\\\/g,"\\").replace(/\\"/g,'"')); return; }
+  }
+  if (_a.startsWith("kp:") && !_a.includes("kd:")) {
+    inputBridge.key(_a.slice(3)); return;
+  }
+  if (_a.startsWith("kd:")) {
+    const mk = _a.match(/^kd:(\S+)\s+kp:(\S+)\s+ku:/);
+    if (mk) { inputBridge.key(mk[1].replace(/,/g,"+") + "+" + mk[2]); return; }
+    const mt = _a.match(/^kd:(\S+)\s+t:"(.+?)"\s+ku:/);
+    if (mt) { inputBridge.key(mt[1].replace(/,/g,"+") + "+" + mt[2].replace(/\\\\/g,"\\").replace(/\\"/g,'"')); return; }
+  }
+  // Mouse commands (c: rc: dc: tc: m: dd: du:) continue below
+  try {
+    execSync(`cliclick ${args}`, { timeout: 5000, stdio: 'pipe' });
+  } catch (e) {
+    // Retry once after 100ms (cliclick mutex/TCC race)
+    console.error(`[cliclick] First attempt failed: ${e.message.slice(0, 80)}, retrying...`);
+    _sleep(100);
+    try {
+      execSync(`cliclick ${args}`, { timeout: 5000, stdio: 'pipe' });
+    } catch (e2) {
+      console.error(`[cliclick] Retry also failed: ${e2.message.slice(0, 80)}`);
+      // Don't throw - let the agent recover via screenshot analysis
+    }
+  }
 }
 
 function _osascript(script) {
@@ -621,13 +950,16 @@ PERSONALITY:
 
    For simple single-action tasks, skip the plan and just do it.
 
-2. EXECUTE WITH CHECKPOINTS:
-   Work through your plan step by step. After completing AND VERIFYING each step:
+2. EXECUTE WITH CHECKPOINTS (MANDATORY):
+   Work through your plan step by step. After completing AND VERIFYING each plan step:
    - Take a screenshot to confirm the step worked
-   - Declare: CHECKPOINT [N]: [what was achieved and what you see on screen]
+   - You MUST declare: CHECKPOINT [N]: [what was achieved and what you see on screen]
    Example: "CHECKPOINT [2]: Navigated to google.com - search bar is visible and focused"
 
-   Checkpoints save your progress. If things go wrong later, you know where to return to.
+   RULE: Every plan step that succeeds MUST have a CHECKPOINT declaration.
+   If you have a 5-step plan, there should be 5 checkpoints by the end.
+   Checkpoints are NOT optional - they are your safety net for backtracking.
+   Without checkpoints, you cannot recover efficiently if something goes wrong later.
 
 3. BACKTRACKING (when stuck - try cheapest recovery first, escalate on failure):
    Recovery actions ordered by COST (always try cheapest first):
@@ -645,6 +977,45 @@ PERSONALITY:
    Before each action, briefly note your state:
    STEP [N]: [what you're doing] - [what app/window/page you see]
    Example: "STEP [3]: Searching for capybara facts - on Google search page"
+
+5. EXPECTATIONS (predict before you act):
+   Before taking an action, declare what you EXPECT to see after it:
+   EXPECT: [what you think the screen will look like after this action]
+   Example: "EXPECT: System Settings window should open with sidebar visible"
+   Example: "EXPECT: Bluetooth settings pane should be selected in the sidebar"
+
+   This helps detect when reality doesn't match your mental model.
+   If you keep getting surprised (action results don't match expectations),
+   stop and take a fresh screenshot to rebuild your understanding.
+
+6. SCENE DESCRIPTIONS (describe what you see at key moments):
+   After each CHECKPOINT, also describe what's on screen:
+   SCENE: [1-sentence description of what's visible on screen]
+   Example: "SCENE: Safari browser open, showing Google.com homepage with search bar focused"
+   Example: "SCENE: System Settings app with Bluetooth pane selected, toggle is ON"
+
+   Also describe the initial screen when you first see it:
+   SCENE: [what's on screen right now]
+
+   SCENE descriptions enable learning across tasks - be specific about which app,
+   which page/pane, and what state the UI is in.
+
+===== BROWSER KEYBOARD SHORTCUTS (PREFER over clicking browser chrome) =====
+
+- Address bar focus: Cmd+L (more reliable than clicking the address bar)
+- Back: Cmd+[ 
+- Forward: Cmd+]
+- Reload: Cmd+R
+- New tab: Cmd+T
+- Close tab: Cmd+W
+- Find on page: Cmd+F
+- Select all in field: Cmd+A
+
+===== CLICK PRECISION =====
+
+Your click coordinates are automatically refined by a local grounding model for better accuracy.
+Focus on identifying the CORRECT element to interact with. Describe what you're clicking clearly.
+For example: "I'll click the Submit button" or "I'll click the address bar".
 
 ===== TECHNICAL RULES =====
 
@@ -795,6 +1166,70 @@ async function executeToolCall(toolName, input) {
     scaledInput.start_coordinate = _scaleCoord(scaledInput.start_coordinate);
   }
 
+  // === ShowUI-2B COORDINATE REFINEMENT (with FRESH pre-action screenshot) ===
+  // Takes a FRESH screenshot before each click to solve the stale-screenshot problem.
+  // The screenshot Claude analyzed is 5-20s old (API call latency). The UI may have changed.
+  // ShowUI-2B grounds on the CURRENT screen state for precise, up-to-date coordinates.
+  const CLICK_ACTIONS = ['left_click', 'right_click', 'middle_click', 'double_click', 'triple_click'];
+
+  // PATCH: Log coordinate pipeline for debugging grounding issues
+  if (CLICK_ACTIONS.includes(action) && scaledInput.coordinate) {
+    console.log('[Grounding-Pipeline] ' + action + ': Claude=' + JSON.stringify(input.coordinate) + ' -> Screen=' + JSON.stringify(scaledInput.coordinate) + ' target="' + (_lastClickTarget || 'none') + '"');
+  }
+
+  if (SHOWUI_ENABLED && _showuiReady && CLICK_ACTIONS.includes(action) && scaledInput.coordinate) {
+    try {
+      // Take FRESH screenshot right now (0.3s) - this is the CURRENT screen state
+      const freshSS = ACTIONS.screenshot();
+      const freshPath = path.join(SCREENSHOT_DIR, 'showui-verify.jpg');
+      if (freshSS && freshSS.base64) {
+        fs.writeFileSync(freshPath, Buffer.from(freshSS.base64, 'base64'));
+        console.log('[ShowUI] Fresh pre-action screenshot captured for refinement');
+
+        // Use the click target hint if available (set by agent loop)
+        // PATCH: Better target extraction for ShowUI grounding
+        // If _lastClickTarget is null (single action or extraction failed),
+        // use any text hint from the input or fall back to action type
+        let targetDesc = _lastClickTarget;
+        if (!targetDesc && input.text) {
+          targetDesc = input.text.slice(0, 50);  // modifier key or text context
+        }
+        if (!targetDesc) {
+          targetDesc = 'the interactive element at this position';  // Better than "clickable element"
+        }
+        const showuiResult = await queryShowUI(freshPath, targetDesc, 2500);
+        if (showuiResult && showuiResult.pixels) {
+          const [sx, sy] = showuiResult.pixels;
+          const [cx, cy] = scaledInput.coordinate;
+          const drift = Math.sqrt(Math.pow(sx - cx, 2) + Math.pow(sy - cy, 2));
+          _showuiStats.queries++;
+          _showuiStats.totalMs += showuiResult.elapsed_ms || 0;
+
+          if (drift < 200 && drift > 5) {
+            // Normal refinement: ShowUI found the element nearby, use its coords
+            console.log('[ShowUI] Refined ' + action + ': (' + cx + ',' + cy + ') -> (' + sx + ',' + sy + ') drift=' + drift.toFixed(0) + 'px target="' + targetDesc + '" (' + showuiResult.elapsed_ms + 'ms)');
+            scaledInput.coordinate = [sx, sy];
+            _showuiStats.refined++;
+            if (typeof onStep === 'function') onStep({ type: 'showui_refine', from: [cx, cy], to: [sx, sy], drift: Math.round(drift), target: targetDesc, ms: showuiResult.elapsed_ms });
+          } else if (drift >= 200) {
+            // Large drift: ShowUI found a different element, not necessarily a screen change.
+            // Keep Claude's original coordinates - they're based on the screenshot Claude analyzed.
+            console.log('[ShowUI] Large drift ' + drift.toFixed(0) + 'px for "' + targetDesc + '" - keeping Claude coords (' + cx + ',' + cy + ')');
+            _showuiStats.failures++;
+          } else {
+            console.log('[ShowUI] Coords already precise (drift ' + drift.toFixed(0) + 'px)');
+          }
+        } else {
+          // ShowUI failed to find element - fall back to Claude's coords
+          console.log('[ShowUI] Could not locate "' + targetDesc + '" on fresh screenshot, using Claude coords');
+        }
+      }
+    } catch (e) {
+      console.log('[ShowUI] Refinement error (non-fatal): ' + e.message);
+    }
+    _lastClickTarget = null; // Reset after use
+  }
+
   // Map native actions to our ACTIONS handlers
   const nativeActionMap = {
     'left_click':      () => executeActionSync('left_click', scaledInput),
@@ -876,6 +1311,20 @@ function parseAgentMarkers(text) {
     result.currentStep = parseInt(stepMatch[1]);
   }
 
+  // Parse EXPECT: (last one wins - it's the expectation for the NEXT action)
+  const expectRegex = /EXPECT:\s*(.+)/g;
+  let expectMatch;
+  while ((expectMatch = expectRegex.exec(text)) !== null) {
+    result.expectation = expectMatch[1].trim();
+  }
+
+  // Parse SCENE: (last one wins - semantic state description)
+  const sceneRegex = /SCENE:\s*(.+)/g;
+  let sceneMatch;
+  while ((sceneMatch = sceneRegex.exec(text)) !== null) {
+    result.scene = sceneMatch[1].trim();
+  }
+
   return result;
 }
 
@@ -922,6 +1371,23 @@ async function agentLoop(apiKey, task, opts = {}) {
     console.error(`[Learning] Context retrieval error: ${e.message}`);
   }
 
+  // Ensure display is awake before taking screenshots
+  // macOS display auto-sleeps during inactivity; screencapture fails when display is off
+  let caffeinatePid = null;
+  try {
+    // Wake display immediately
+    require('child_process').execSync('caffeinate -u -t 1', { timeout: 3000, stdio: 'pipe' });
+    // Keep display awake for the entire agent run (background process)
+    const caffProc = require('child_process').spawn('caffeinate', ['-u', '-d', '-t', String(maxIter * 30)], {
+      stdio: 'ignore', detached: true,
+    });
+    caffeinatePid = caffProc.pid;
+    caffProc.unref();
+    console.log('[Agent] Display wake: caffeinate started (pid: ' + caffeinatePid + ')');
+  } catch (e) {
+    console.warn('[Agent] Display wake failed: ' + e.message + ' (continuing anyway)');
+  }
+
   // Start with a screenshot
   const initialSS = ACTIONS.screenshot();
 
@@ -956,9 +1422,9 @@ async function agentLoop(apiKey, task, opts = {}) {
 
     // === ESCALATION CHECK (adaptive threshold) ===
     // Threshold adapts to task complexity:
-    //   base (4) for simple tasks, base + planSteps for planned tasks
-    //   Proof: Sonnet needs ~2 iterations/step. A 5-step plan needs ~10 iterations.
-    //   Escalating at 4 for a 5-step task = premature. Escalating at 4+5=9 = correct.
+    //   base (8) for simple tasks, base + planSteps for planned tasks
+    //   Proof: Sonnet needs ~2-3 iterations/step. A 5-step plan needs ~10-15 iterations.
+    //   Escalating at 4 for a 5-step task = premature. Base 8 + 5 = 13, giving Sonnet proper runway.
     const planSteps = trajectory?.taskPlan?.totalSteps || 0;
     const adaptiveThreshold = ESCALATION_THRESHOLD_BASE + Math.min(planSteps, 10);
 
@@ -968,11 +1434,11 @@ async function agentLoop(apiKey, task, opts = {}) {
 
       if (iteration > adaptiveThreshold) {
         escalationReason = `iteration ${iteration} > adaptive threshold ${adaptiveThreshold} (base ${ESCALATION_THRESHOLD_BASE} + ${planSteps} plan steps)`;
-      } else if (loopCount >= 1) {
+      } else if (loopCount >= 2) {
         escalationReason = `loop detected (${loopCount} loops)`;
       } else if (stagnationCount >= 2) {
         escalationReason = `stagnation detected (${stagnationCount} stagnations)`;
-      } else if (recoveryLevel >= 2) {
+      } else if (recoveryLevel >= 3) {
         escalationReason = `recovery level ${recoveryLevel} (graph: multiple cycles/stagnations in state graph)`;
       }
 
@@ -990,6 +1456,17 @@ async function agentLoop(apiKey, task, opts = {}) {
     // Two layers of context injection:
     //   1. Learning context: past experience (reflections, skills, segments)
     //   2. Recovery hints: current session state (checkpoints, recovery level)
+    // PATCHED: Pre-fetch AX elements for hybrid grounding
+    let _axContext = '';
+    try {
+      _axContext = await axg.getContext(2500);
+      if (_axContext) {
+        console.log(`[Agent] AX context: ${axg.getStats().cachedElements} elements pre-fetched`);
+      }
+    } catch (axErr) {
+      console.log('[Agent] AX pre-fetch failed (non-fatal):', axErr.message);
+    }
+
     let effectiveSystemPrompt = systemPrompt;
     try {
       if (trajectory) {
@@ -1011,6 +1488,11 @@ async function agentLoop(apiKey, task, opts = {}) {
         console.log(`[Agent] Learning context injected (no trajectory)`);
       }
     } catch (e) { console.error(`[Trajectory] hints error: ${e.message}`); }
+
+    // PATCHED: Append AX element context to system prompt (hybrid grounding)
+    if (_axContext) {
+      effectiveSystemPrompt = (effectiveSystemPrompt || DEFAULT_SYSTEM_PROMPT) + '\n' + _axContext;
+    }
 
     let response;
     try {
@@ -1115,6 +1597,12 @@ async function agentLoop(apiKey, task, opts = {}) {
             if (onStep) onStep({ type: 'plan', steps: markers.plan });
           }
 
+          // Store semantic state (SCENE) on current trajectory node
+          if (markers.scene && trajectory) {
+            trajectory.setSemanticState(markers.scene);
+            if (onStep) onStep({ type: 'scene', text: markers.scene });
+          }
+
           // Store checkpoints in trajectory (verified-good states)
           for (const cp of markers.checkpoints) {
             if (trajectory) {
@@ -1128,6 +1616,14 @@ async function agentLoop(apiKey, task, opts = {}) {
           if (markers.currentStep !== null && trajectory) {
             trajectory.currentStep = markers.currentStep;
           }
+
+          // Store expectation on current trajectory node
+          if (markers.expectation && trajectory) {
+            trajectory.setExpectation(markers.expectation);
+            console.log(`[Agent] Expectation set: "${markers.expectation.slice(0, 80)}"`);
+            if (onStep) onStep({ type: 'expectation', text: markers.expectation });
+          }
+
         } catch (e) {
           console.error(`[Agent] Marker parse error (non-fatal): ${e.message}`);
         }
@@ -1138,12 +1634,63 @@ async function agentLoop(apiKey, task, opts = {}) {
         const actionName = (name === 'computer' && input.action) ? input.action : name;
         console.log(`[Agent] Tool: ${name}, Action: ${actionName}, Input: ${JSON.stringify(input).slice(0, 120)}`);
 
+        // ShowUI-2B: Extract click target from Claude's reasoning for coordinate refinement
+        if (SHOWUI_ENABLED && name === 'computer' && input.coordinate && finalText) {
+          const clickTarget = extractClickTarget(finalText);
+          if (clickTarget) {
+            _lastClickTarget = clickTarget;
+            console.log('[ShowUI] Click target extracted: "' + clickTarget + '"');
+          }
+        }
+
         let result;
         try {
           result = await executeToolCall(name, input);
         } catch (toolErr) {
           console.error(`[Agent] executeToolCall CRASHED: ${toolErr.message}\n${toolErr.stack}`);
           result = { error: `Tool execution failed: ${toolErr.message}` };
+        }
+
+        // PATCH: Set navigation flag on trajectory before next screenshot's addNode
+        if (trajectory && name === 'computer' && input) {
+          const _isNav = _isNavigationAction(input.action, input);
+          if (_isNav) {
+            trajectory._expectNavigation = true;
+            console.log('[Agent] NAV action: ' + input.action + ' -> surprise suppressed for next screenshot');
+          }
+        }
+
+        // === SCREEN CHANGE DETECTION ===
+        // If ShowUI detected the screen changed since Claude's screenshot (drift > 200px),
+        // don't execute the stale action. Instead, inject a fresh screenshot so Claude
+        // can re-analyze the current state and decide the correct action.
+        if (result && result.screen_changed && result.freshBase64) {
+          console.log(`[Agent] Screen changed detected (drift: ${result.drift}px). Re-querying Claude with fresh screenshot.`);
+          if (onStep) onStep({ type: 'screen_change_requery', iteration, drift: result.drift, target: result.target });
+
+          // Return a tool_result with the fresh screenshot image so Claude sees current state
+          // Also include a text explanation so Claude knows what happened
+          toolResults.push({
+            type: 'tool_result',
+            tool_use_id: id,
+            content: [
+              { type: 'text', text: `[SCREEN CHANGED] The UI has changed since your last screenshot (element "${result.target}" moved ${result.drift}px from expected position). Here is a fresh screenshot of the CURRENT screen state. Please re-analyze and decide the correct action.` },
+              { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: result.freshBase64 } },
+            ],
+            is_error: false,
+          });
+          // Skip the normal tool result handling - we already pushed the fresh screenshot
+          // Track in trajectory as a screen-change event
+          try {
+            if (trajectory) {
+              trajectory.addNode(
+                result.freshBase64,
+                { type: 'tool_use', name, input },
+                'screen_changed'
+              );
+            }
+          } catch (e) { console.error(`[Trajectory] screen_changed addNode error: ${e.message}`); }
+          continue; // Skip to next block in this response (if any)
         }
 
         const stepData = {
@@ -1191,15 +1738,103 @@ async function agentLoop(apiKey, task, opts = {}) {
                 console.log(`[Agent] STAGNATION at iteration ${iteration}: last action had no visible effect [stagnations: ${stagnationCount}, recovery: L${recoveryLvl}]`);
                 if (onStep) onStep({ type: 'stagnation_detected', iteration, recoveryLevel: recoveryLvl });
               }
+              if (trajResult.surpriseDetected) {
+                stepData.surpriseDetected = true;
+                stepData.surpriseScore = trajResult.surpriseScore;
+                const recoveryLvl = trajectory.getRecoveryLevel();
+                console.log(`[Agent] SURPRISE at iteration ${iteration}: expectation mismatch (score: ${trajResult.surpriseScore.toFixed(2)}) [recovery: L${recoveryLvl}]`);
+                if (onStep) onStep({ type: 'surprise_detected', iteration, surpriseScore: trajResult.surpriseScore, recoveryLevel: recoveryLvl });
+              }
+
+              // === BRANCH MANAGEMENT ===
+              // When an issue triggers recovery level 1+, close the current branch
+              // as failed and start a new one from the nearest checkpoint.
+              const issueDetected = trajResult.loopDetected || trajResult.stagnationDetected || trajResult.surpriseDetected;
+              if (issueDetected) {
+                // Branch on ANY issue if: checkpoints exist, enough budget remains, branch had fair shot
+                const remainingBudget = maxIter - iteration;
+                if (trajectory.checkpoints.length > 0 && remainingBudget >= 5) {
+                  const activeBranch = trajectory.branches[trajectory.activeBranchIndex];
+                  // Only branch if current branch has had 3+ frames (avoid rapid churn)
+                  const framesInBranch = (trajectory.nodes.length - 1) - (activeBranch?.startFrameIndex || 0);
+                  if (framesInBranch >= 3) {
+                    // Auto-generate failure description
+                    let failureType = 'encountered an issue';
+                    if (trajResult.loopDetected) failureType = `hit a loop (same screen as ${trajResult.matchedNodeId})`;
+                    else if (trajResult.stagnationDetected) failureType = 'action had no visible effect (stagnation)';
+                    else if (trajResult.surpriseDetected) failureType = `unexpected result (surprise score: ${trajResult.surpriseScore.toFixed(2)})`;
+
+                    const lesson = trajectory._autoLesson(failureType);
+                    trajectory.closeBranch('failed', failureType, lesson);
+
+                    // Start new branch from nearest checkpoint
+                    const lastCp = trajectory.getLastCheckpoint();
+                    const branchName = trajectory._autoBranchName();
+                    trajectory.createBranch(branchName, `retry after: ${failureType.slice(0, 50)}`, lastCp.nodeIndex);
+
+                    // Compute navigation plan for the checkpoint we're returning to
+                    const navPlan = trajectory.computeNavigationPlan();
+                    console.log(`[Agent] BRANCH: closed failed branch, started "${branchName}" from checkpoint [${lastCp.stepNumber}]`);
+                    if (navPlan.actions.length > 0) {
+                      console.log(`[Agent] NAV PLAN: ${navPlan.actions.length} compensating actions, cost=${navPlan.estimatedCost}, ${navPlan.actionsSinceCheckpoint} actions to undo`);
+                      for (const act of navPlan.actions) {
+                        if (act.action !== 'screenshot') {
+                          console.log(`[Agent]   -> ${act.text}${act.repeat > 1 ? ' x' + act.repeat : ''}: ${act.reason}`);
+                        }
+                      }
+                    }
+                    if (onStep) onStep({ type: 'branch_created', branchName, lesson, fromCheckpoint: lastCp.stepNumber, navigationPlan: navPlan });
+                  }
+                }
+              }
             }
           } catch (e) { console.error(`[Trajectory] addNode error: ${e.message}`); }
+
+          // === NAVIGATION VERIFICATION ===
+          // After a branch switch, check if the agent arrived at the target checkpoint
+          if (trajectory && trajectory.branches.length > 1) {
+            const activeBranch = trajectory.branches[trajectory.activeBranchIndex];
+            if (activeBranch && activeBranch.startFrameIndex >= trajectory.nodes.length - 3) {
+              // We're within 3 frames of a branch start — check navigation
+              const cpIdx = trajectory.checkpoints.findIndex(cp => cp.nodeIndex === activeBranch.baseFrameIndex);
+              if (cpIdx >= 0) {
+                const navResult = trajectory.verifyNavigation(cpIdx);
+                if (navResult.match === 'exact' || navResult.match === 'perceptual') {
+                  console.log(`[Agent] NAV VERIFIED: ${navResult.match} match — arrived at checkpoint [${trajectory.checkpoints[cpIdx].stepNumber}]`);
+                  if (onStep) onStep({ type: 'navigation_verified', match: navResult.match, checkpoint: trajectory.checkpoints[cpIdx].stepNumber });
+                } else if (trajectory.nodes.length > activeBranch.startFrameIndex + 2) {
+                  // Give 2 frames grace period, then flag
+                  console.log(`[Agent] NAV CHECK: screenshot does not match checkpoint (may still be navigating)`);
+                }
+              }
+            }
+          }
+
+          // Build screenshot tool result content
+          const screenshotContent = [
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: result.base64 } },
+          ];
+
+          // Checkpoint reminder: nudge agent if no checkpoint declared recently
+          if (trajectory) {
+            const nodeCount = trajectory.nodes.length;
+            const lastCpNodeIdx = trajectory.checkpoints.length > 0
+              ? trajectory.checkpoints[trajectory.checkpoints.length - 1].nodeIndex
+              : -1;
+            const stepsSinceCheckpoint = nodeCount - 1 - lastCpNodeIdx;
+            if (nodeCount >= 4 && stepsSinceCheckpoint >= 4) {
+              screenshotContent.push({
+                type: 'text',
+                text: '[SYSTEM REMINDER: You have not declared a CHECKPOINT in the last ' + stepsSinceCheckpoint + ' actions. Every successful plan step MUST have a CHECKPOINT declaration. Declare one NOW if any progress was made.]',
+              });
+              console.log('[Agent] Checkpoint reminder injected (' + stepsSinceCheckpoint + ' steps since last checkpoint)');
+            }
+          }
 
           toolResults.push({
             type: 'tool_result',
             tool_use_id: id,
-            content: [
-              { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: result.base64 } },
-            ],
+            content: screenshotContent,
           });
         } else {
           toolResults.push({
@@ -1214,8 +1849,15 @@ async function agentLoop(apiKey, task, opts = {}) {
 
     // If no tool calls, agent is done
     if (toolResults.length === 0) {
+      // Clean up display wake process
+      if (caffeinatePid) { try { process.kill(caffeinatePid); } catch(e) {} }
       const checkpointCount = trajectory ? trajectory.checkpoints.length : 0;
       const planSteps = trajectory?.taskPlan?.totalSteps || 0;
+      // ShowUI-2B grounding stats
+      if (SHOWUI_ENABLED && _showuiStats.queries > 0) {
+        console.log('[ShowUI] Stats: ' + _showuiStats.queries + ' queries, ' + _showuiStats.refined + ' refined, ' + _showuiStats.failures + ' failures, avg ' + Math.round(_showuiStats.totalMs / _showuiStats.queries) + 'ms');
+        if (onStep) onStep({ type: 'showui_stats', queries: _showuiStats.queries, refined: _showuiStats.refined, failures: _showuiStats.failures, avgMs: Math.round(_showuiStats.totalMs / _showuiStats.queries) });
+      }
       console.log(`[Agent] Task complete after ${iteration} iterations (model: ${MODELS[currentModel].label}, escalated: ${escalated}, checkpoints: ${checkpointCount}/${planSteps})`);
       let viewerPath = null;
       try { if (trajectory) viewerPath = trajectory.complete(true, finalText); }
@@ -1275,22 +1917,32 @@ async function agentLoop(apiKey, task, opts = {}) {
     }
   }
 
+  // Clean up display wake process
+  if (caffeinatePid) { try { process.kill(caffeinatePid); } catch(e) {} }
+
   const checkpointCount = trajectory ? trajectory.checkpoints.length : 0;
   const planSteps2 = trajectory?.taskPlan?.totalSteps || 0;
+
+  // Max iterations exhausted - determine success from checkpoint progress
+  const completionRatio = (planSteps2 > 0 && checkpointCount > 0) ? checkpointCount / planSteps2 : 0;
+  const maxIterSuccess = completionRatio >= 0.8; // 80%+ checkpoints = success
+  const maxIterStatus = maxIterSuccess ? 'completed' : (checkpointCount > 0 ? 'partial' : 'failed');
   console.log(`[Agent] Completed ${maxIter} iterations (model: ${MODELS[currentModel].label}, escalated: ${escalated}, checkpoints: ${checkpointCount}/${planSteps2})`);
+  console.log(`[Agent] Max iterations reached. Status: ${maxIterStatus} (checkpoints: ${checkpointCount}/${planSteps2}, ratio: ${(completionRatio * 100).toFixed(0)}%)`);
+
   let viewerPath = null;
-  try { if (trajectory) viewerPath = trajectory.complete(true, 'Task completed after extended run'); }
+  try { if (trajectory) viewerPath = trajectory.complete(completionRatio >= 0.8, completionRatio >= 0.8 ? 'Task completed after extended run' : 'Task incomplete - max iterations reached'); }
   catch (e) { console.error(`[Trajectory] complete error: ${e.message}`); }
   if (viewerPath) console.log(`[Agent] Trajectory viewer: ${viewerPath}`);
 
   // === LEARNING PIPELINE (async, non-blocking) ===
-  learnFromTrajectory(taskId, 'Task completed after extended run').then(learningResult => {
+  learnFromTrajectory(taskId, maxIterStatus === 'failed' ? 'Task failed - max iterations exhausted' : 'Task completed after extended run').then(learningResult => {
     console.log(`[Learning] Background pipeline done: ${JSON.stringify(learningResult)}`);
   }).catch(e => {
     console.error(`[Learning] Background pipeline error: ${e.message}`);
   });
 
-  return { success: true, iterations: iteration, steps, finalText: 'Alright, I went through a ton of steps on this one. Check the results!', messages, trajectoryId: taskId, trajectoryViewer: viewerPath, model: MODELS[currentModel].id, escalated, checkpoints: checkpointCount, planSteps: planSteps2 };
+  return { success: maxIterSuccess, status: maxIterStatus, iterations: iteration, steps, finalText: maxIterSuccess ? 'Done! Took a lot of steps but got there.' : `Hit max iterations (${maxIter}). Completed ${checkpointCount}/${planSteps2} steps.`, messages, trajectoryId: taskId, trajectoryViewer: viewerPath, model: MODELS[currentModel].id, escalated, checkpoints: checkpointCount, planSteps: planSteps2 };
 }
 
 // ============================================================
@@ -1298,6 +1950,9 @@ async function agentLoop(apiKey, task, opts = {}) {
 // ============================================================
 
 function mountComputerUseRoutes(app) {
+  // PATCHED: Register AX grounding monitoring endpoints
+  axg.setupRoutes(app);
+
 
   // -----------------------------------------------------------
   // AGENTIC ENDPOINT - Give a task, Opus 4.6 does it
@@ -1457,6 +2112,128 @@ function mountComputerUseRoutes(app) {
   });
 
   // -----------------------------------------------------------
+
+  // -----------------------------------------------------------
+  // BISECT - Binary search for root cause in a trajectory
+  // -----------------------------------------------------------
+  app.post('/computer/bisect', async (req, res) => {
+    try {
+      const { trajectoryId, goodStep, badStep, apiKey } = req.body;
+      if (!trajectoryId) return res.status(400).json({ error: 'trajectoryId required' });
+
+      // Load trajectory from disk
+      const traj = loadTrajectory(trajectoryId);
+      if (!traj) return res.status(404).json({ error: `Trajectory ${trajectoryId} not found` });
+      if (traj.nodes.length < 2) return res.status(400).json({ error: 'Trajectory has fewer than 2 frames' });
+
+      const key = apiKey || process.env.ANTHROPIC_API_KEY || AI_GATEWAY_KEY;
+      const taskDesc = traj.taskDescription || 'unknown task';
+
+      // LLM judge function: sends screenshot to Sonnet, asks good/bad
+      const judgeFn = async (frame) => {
+        if (!frame.screenshotPath || !fs.existsSync(frame.screenshotPath)) {
+          // No screenshot available -- infer from flags
+          if (frame.flags.includes('loop') || frame.flags.includes('surprise')) return 'bad';
+          if (frame.flags.includes('checkpoint')) return 'good';
+          return 'good'; // Default to good if we can't see the screenshot
+        }
+
+        const imgData = fs.readFileSync(frame.screenshotPath);
+        const base64 = imgData.toString('base64');
+        const mediaType = frame.screenshotPath.endsWith('.jpg') ? 'image/jpeg' : 'image/png';
+
+        const judgePrompt = `You are a binary search judge for a computer-use agent debugging tool.
+
+The agent was performing this task: "${taskDesc}"
+
+Look at this screenshot from step ${frame.index} of the trajectory.
+The agent's action at this step was: ${frame.action?.raw || 'none'}
+Action result: ${typeof frame.toolResult === 'string' ? frame.toolResult.slice(0, 200) : JSON.stringify(frame.toolResult || '').slice(0, 200)}
+
+Determine if the screen state is:
+- GOOD: The agent is on track. The task is progressing correctly. The screen shows expected state.
+- BAD: Something has gone wrong. The agent is off track, in a wrong app, seeing an error, stuck, or the task has derailed.
+
+Reply with EXACTLY one word: GOOD or BAD`;
+
+        const messages = [{
+          role: 'user',
+          content: [
+            { type: 'image', source: { type: 'base64', media_type: mediaType, data: base64 } },
+            { type: 'text', text: judgePrompt },
+          ],
+        }];
+
+        try {
+          const response = await new Promise((resolve, reject) => {
+            callLLM(key, messages, 'You are a precise screenshot analysis judge. Reply with exactly one word: GOOD or BAD.', 'sonnet')
+              .then(resolve)
+              .catch(reject);
+          });
+
+          // Parse response
+          const responseText = (response.content || [])
+            .filter(c => c.type === 'text')
+            .map(c => c.text)
+            .join(' ')
+            .trim()
+            .toUpperCase();
+
+          if (responseText.includes('BAD')) return 'bad';
+          if (responseText.includes('GOOD')) return 'good';
+          // Ambiguous -- default to good (conservative)
+          console.log(`[Bisect] Ambiguous judge response at frame ${frame.index}: "${responseText.slice(0, 50)}"`);
+          return 'good';
+        } catch (err) {
+          console.error(`[Bisect] LLM judge failed at frame ${frame.index}:`, err.message);
+          // Fallback: use flags
+          if (frame.flags.includes('loop') || frame.flags.includes('surprise')) return 'bad';
+          return 'good';
+        }
+      };
+
+      console.log(`[Bisect] Starting bisect on ${trajectoryId}: ${traj.nodes.length} frames, task: "${taskDesc.slice(0, 60)}"`);
+
+      const result = await traj.bisect(
+        goodStep || 0,
+        badStep !== undefined ? badStep : null,
+        judgeFn
+      );
+
+      // Save bisect result alongside trajectory
+      const bisectPath = path.join(TRAJECTORY_DIR, trajectoryId, 'bisect-result.json');
+      fs.writeFileSync(bisectPath, JSON.stringify(result, null, 2));
+      console.log(`[Bisect] Result saved to ${bisectPath}`);
+
+      // Also update trajectory.json with bisect info
+      const trajDataPath = path.join(TRAJECTORY_DIR, trajectoryId, 'trajectory.json');
+      try {
+        const trajData = JSON.parse(fs.readFileSync(trajDataPath, 'utf8'));
+        trajData.bisectResult = {
+          culpritIndex: result.culpritIndex,
+          culpritAction: result.culpritAction,
+          stepsChecked: result.stepsChecked,
+          confidence: result.confidence,
+          timestamp: Date.now(),
+        };
+        fs.writeFileSync(trajDataPath, JSON.stringify(trajData, null, 2));
+      } catch (e) {
+        console.error('[Bisect] Could not update trajectory.json:', e.message);
+      }
+
+      res.json({
+        success: true,
+        trajectoryId,
+        taskDescription: taskDesc,
+        ...result,
+      });
+    } catch (err) {
+      console.error('[Bisect] Error:', err.message);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+
   // TRAJECTORY ROUTES - View agent execution history
   // -----------------------------------------------------------
 
@@ -1577,4 +2354,17 @@ function generateTrajectoryDashboard(trajectories) {
 </body></html>`;
 }
 
-module.exports = { mountComputerUseRoutes, executeAction, executeActionSync, agentLoop, ACTIONS, getInfo, SCREEN_W, SCREEN_H, SCALED_W, SCALED_H, SCALE_FACTOR, setMacroRecorder };
+// ShowUI diagnostic
+function getShowUIStatus() {
+  return {
+    enabled: SHOWUI_ENABLED,
+    ready: _showuiReady,
+    workerAlive: _showuiProc && !_showuiProc.killed,
+    workerPid: _showuiProc ? _showuiProc.pid : null,
+    stats: _showuiStats,
+    bufferLen: _showuiBuffer.length,
+    pendingCallbacks: Object.keys(_showuiCallbacks).length,
+  };
+}
+
+module.exports = { mountComputerUseRoutes, axGrounding: axg, executeAction, executeActionSync, agentLoop, ACTIONS, getInfo, SCREEN_W, SCREEN_H, SCALED_W, SCALED_H, SCALE_FACTOR, setMacroRecorder, queryShowUI, getShowUIStatus };

@@ -160,8 +160,8 @@ class ProxySession {
     this.userInstructions = options.instructions || '';
     this.userName = options.userName || 'Nivesh';
     this.kokoroVoice = options.voice || KOKORO_VOICE;
-    this.ttsEngine = options.ttsEngine || 'kokoro'; // 'kokoro' or 'qwen3'
-    this.cloneVoice = options.cloneVoice || '';      // enrolled voice name for Qwen3 cloning
+    this.ttsEngine = options.ttsEngine || 'qwen3';  // 'qwen3' (default) or 'kokoro'
+    this.cloneVoice = options.cloneVoice || 'nivesh'; // Nivesh's enrolled voice for Qwen3 cloning
     this.whisperLang = options.language || 'auto'; // STT language: 'auto', 'en', 'hi', etc.
 
     // Mode: 'meeting' (default) or 'call' (WhatsApp/phone call)

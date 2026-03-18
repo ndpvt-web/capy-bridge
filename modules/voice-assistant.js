@@ -208,6 +208,103 @@ function isConversational(command) {
   return CONVERSATIONAL_PATTERNS.some(p => p.test(trimmed));
 }
 
+// ============================================================================
+// BRAIN COMMAND ROUTING (Phase 1 integration)
+// ============================================================================
+
+/**
+ * BRAIN_COMMAND_PATTERNS -- commands needing Brain tool orchestration
+ * (email, calendar, reminders, memory, music, etc.) but NOT screen interaction.
+ * Conservative: false negatives fall through to agentLoop (safe, just slower).
+ */
+const BRAIN_COMMAND_PATTERNS = [
+  // Email/Mail (mac_mail)
+  /\b(check|read|get|show|any|new)\b.{0,20}\b(email|mail|inbox)\b/i,
+  /\b(email|mail|inbox)\b.{0,20}\b(check|unread|new)\b/i,
+  // Battery/System (mac_system)
+  /\b(battery|charge|power)\b.{0,10}\b(level|status|percent|left)\b/i,
+  /\b(what|how).{0,10}\b(battery|charge)\b/i,
+  /\b(system|device)\s+(info|status|health)\b/i,
+  /\bwi-?fi\s+(status|connected|name|network)\b/i,
+  /\bwhat apps? (are|is) (running|open)\b/i,
+  // Reminders (mac_reminders)
+  /\b(set|create|add|make)\b.{0,10}\b(reminder|todo)\b/i,
+  /\bremind me\b/i,
+  /\b(list|show|check|get|what)\b.{0,15}\b(reminder|todo)s?\b/i,
+  // Calendar (mac_calendar)
+  /\b(what|any|show|check|list).{0,15}\b(calendar|event|meeting|schedule|appointment)s?\b/i,
+  /\b(schedule|add|create)\b.{0,10}\b(event|meeting|appointment)\b/i,
+  /\bwhat.{0,10}(today|tomorrow|this week).{0,10}(calendar|schedule|event|meeting)?\b/i,
+  // Memory (memory_search, memory_store)
+  /\b(search|find|look|recall|retrieve).{0,10}\b(memory|memories)\b/i,
+  /\b(remember|store|save|memorize)\b.{0,10}\b(that|this|the)\b/i,
+  /\bwhat do you (know|remember)\b.{0,5}\babout\b/i,
+  // Music (mac_music)
+  /\b(play|pause|stop|skip|next|previous)\b.{0,10}\b(music|song|track|album)\b/i,
+  /\b(play|pause|resume|stop)\s+music\b/i,
+  /\bwhat.{0,5}(playing|song|track)\b/i,
+  /\b(volume|turn)\s+(up|down|mute)\b/i,
+  // Notes (mac_notes)
+  /\b(create|make|write|add)\b.{0,10}\bnote\b/i,
+  /\b(search|find|show)\b.{0,10}\bnotes?\b/i,
+  // Web Search
+  /\b(search|look up|google|find|research)\b.{0,5}\b(the web|online|internet|for)\b/i,
+  // Contacts (mac_contacts)
+  /\b(find|search|look up|get)\b.{0,10}\bcontacts?\b/i,
+  // Call agent / Meeting proxy control
+  /\b(start|stop|end)\b.{0,10}\b(call|phone)\b.{0,5}\bagent\b/i,
+  /\b(start|stop|end)\b.{0,10}\bmeeting\s*proxy\b/i,
+  // Morning briefing / daily summary
+  /\b(morning|daily|today)\b.{0,5}\b(briefing|summary|update|rundown)\b/i,
+  /\bgive me (a |my |the )?(briefing|summary|update|rundown)\b/i,
+  // Screenshot + analysis (no screen interaction needed)
+  /\b(take|capture)\b.{0,5}\bscreenshot\b/i,
+  /\bwhat.{0,5}(on|is on)\b.{0,5}\b(my|the)?\s*screen\b/i,
+  // Scheduler
+  /\b(schedule|create)\b.{0,5}\btask\b/i,
+  /\b(list|show|cancel)\b.{0,10}\bscheduled\b/i,
+];
+
+function isBrainCommand(command) {
+  const trimmed = command.trim();
+  return BRAIN_COMMAND_PATTERNS.some(p => p.test(trimmed));
+}
+
+/**
+ * Route command to Brain orchestrator via localhost HTTP.
+ * Returns result object or null (signals fall-back to agentLoop).
+ */
+async function brainQuery(command) {
+  try {
+    const port = process.env.PORT || 7888;
+    const token = process.env.CAPY_BRIDGE_TOKEN || '';
+    const resp = await fetch(`http://localhost:${port}/brain/query`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
+      },
+      body: JSON.stringify({ message: command }),
+      signal: AbortSignal.timeout(60000),
+    });
+    const result = await resp.json();
+    if (result.success && result.data) {
+      const text = result.data.response || result.data.finalText || '';
+      return {
+        success: true,
+        finalText: text,
+        brain: true,
+        iterations: result.data.iterations,
+        cost: result.data.cost,
+      };
+    }
+    console.error('[Voice] Brain returned failure:', result.error);
+    return null;
+  } catch (err) {
+    console.error('[Voice] Brain query failed, fall back to agentLoop:', err.message);
+    return null;
+  }
+}
 // Chat system prompt — personality without computer-use instructions
 const CHAT_SYSTEM_PROMPT = `You are CAPY - a voice AI assistant. The user just spoke to you casually.
 
@@ -298,6 +395,111 @@ async function initKokoroServer() {
   }
 }
 
+// ============================================================
+// QWEN3 TTS - Voice cloning with Nivesh's enrolled voice
+// ============================================================
+const QWEN3_CLONE_VOICE = 'nivesh';
+const QWEN3_TTS_PORT = 7891;
+
+async function speakQwen3(text) {
+  if (!text) return false;
+  text = text.slice(0, 500);
+
+  try {
+    const http = require('http');
+    const fs = require('fs');
+    const path = require('path');
+    const os = require('os');
+
+    // Use streaming TTS: chunks are decoded incrementally (faster than batch),
+    // but we accumulate them into a buffer and play as a complete WAV to avoid
+    // audio breaks (the model generates at ~0.5x real-time).
+    const body = JSON.stringify({
+      text,
+      clone_voice: QWEN3_CLONE_VOICE,
+      stream: true,
+      streaming_interval: 0.5,
+    });
+
+    const pcmData = await new Promise((resolve, reject) => {
+      const chunks = [];
+      let totalBytes = 0;
+      const t0 = Date.now();
+
+      const req = http.request({
+        hostname: '127.0.0.1', port: QWEN3_TTS_PORT,
+        path: '/tts', method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+        timeout: 90000,
+      }, (res) => {
+        if (res.statusCode !== 200) {
+          reject(new Error('Qwen3 TTS HTTP ' + res.statusCode));
+          return;
+        }
+
+        res.on('data', (chunk) => {
+          chunks.push(chunk);
+          totalBytes += chunk.length;
+        });
+
+        res.on('end', () => {
+          const elapsed = Date.now() - t0;
+          const audioDur = (totalBytes / 48000).toFixed(1);
+          console.log('[Voice] Qwen3 stream: ' + elapsed + 'ms gen, ' + audioDur + 's audio');
+          resolve(Buffer.concat(chunks));
+        });
+
+        res.on('error', reject);
+      });
+
+      req.on('error', reject);
+      req.on('timeout', () => { req.destroy(); reject(new Error('Qwen3 TTS timeout')); });
+      req.write(body);
+      req.end();
+    });
+
+    if (pcmData.length === 0) return false;
+
+    // Build WAV from accumulated PCM
+    const wavHeader = Buffer.alloc(44);
+    const numSamples = pcmData.length / 2;
+    const dataSize = pcmData.length;
+    wavHeader.write('RIFF', 0);
+    wavHeader.writeUInt32LE(36 + dataSize, 4);
+    wavHeader.write('WAVE', 8);
+    wavHeader.write('fmt ', 12);
+    wavHeader.writeUInt32LE(16, 16);       // PCM format chunk size
+    wavHeader.writeUInt16LE(1, 20);        // PCM format
+    wavHeader.writeUInt16LE(1, 22);        // mono
+    wavHeader.writeUInt32LE(24000, 24);    // sample rate
+    wavHeader.writeUInt32LE(48000, 28);    // byte rate (24000 * 2)
+    wavHeader.writeUInt16LE(2, 32);        // block align
+    wavHeader.writeUInt16LE(16, 34);       // bits per sample
+    wavHeader.write('data', 36);
+    wavHeader.writeUInt32LE(dataSize, 40);
+
+    const wavBuf = Buffer.concat([wavHeader, pcmData]);
+
+    // Write and play
+    const voiceDir = path.join(os.homedir(), '.capy-voice');
+    if (!fs.existsSync(voiceDir)) fs.mkdirSync(voiceDir, { recursive: true });
+    const outFile = path.join(voiceDir, 'qwen3-' + Date.now() + '.wav');
+    fs.writeFileSync(outFile, wavBuf);
+
+    await new Promise((resolve) => {
+      require('child_process').exec('afplay "' + outFile + '"', { timeout: 60000 }, (err) => {
+        if (err) console.warn('[Voice] afplay error:', err.message);
+        try { fs.unlinkSync(outFile); } catch (e) {}
+        resolve();
+      });
+    });
+    return true;
+  } catch (e) {
+    console.warn('[Voice] Qwen3 TTS failed, falling back:', e.message);
+    return false;
+  }
+}
+
 // Kokoro TTS is lazy-loaded on first speakKokoro() call
 // (removed eager init to prevent 86MB ONNX model from blocking event loop on startup)
 
@@ -306,6 +508,9 @@ let kokoroLoading = false;
 async function speakKokoro(text, voice) {
   if (!text) return;
   text = text.slice(0, 300);
+
+  // Try Qwen3 cloned voice first
+  if (await speakQwen3(text)) return;
 
   // Lazy-load Kokoro on first use (non-blocking)
   if (!kokoroReady && !kokoroLoading) {
@@ -443,7 +648,10 @@ const LANG_VOICES = {
   hi: { voice: 'Lekha', rate: 180 },
 };
 
-function speak(text, voice, rate) {
+async function speak(text, voice, rate, macosOnly) {
+  // Try Qwen3 cloned voice first (much more natural than macOS say)
+  if (!macosOnly && await speakQwen3(text)) return { success: true, text, engine: 'qwen3' };
+
   return new Promise((resolve, reject) => {
     const safe = shellEscape(text.slice(0, 500));
     // Auto-detect language if no explicit voice given
@@ -872,7 +1080,8 @@ function mountVoiceAssistantRoutes(app) {
       }
 
       const conversational = isConversational(command);
-      console.log(`[Voice] Command: "${command}" (tts: ${tts}, chat: ${conversational}, agent: ${activeAgent.name})`);
+      const brainCmd = !conversational && isBrainCommand(command);
+      console.log(`[Voice] Command: "${command}" (tts: ${tts}, chat: ${conversational}, brain: ${brainCmd}, agent: ${activeAgent.name})`);
 
       let result;
       if (conversational) {
@@ -880,6 +1089,21 @@ function mountVoiceAssistantRoutes(app) {
         result = (activeAgent.llm === 'grok')
           ? await grokQuickChat(key, command)
           : await quickChat(key, command);
+      } else if (brainCmd) {
+        // Brain path: tool orchestration without screen interaction
+        if (tts !== false) speak('On it').catch(() => {});
+        emitOverlayEvent({ type: "brain_routing", command });
+        result = await brainQuery(command);
+        if (!result) {
+          console.log('[Voice] Brain failed, falling back to agentLoop');
+          result = await agentLoop(key, command, {
+            maxIterations: maxIterations || 500,
+            systemPrompt: systemPrompt || VOICE_SYSTEM_PROMPT,
+            onStep: (step) => {
+              emitOverlayEvent({ type: 'step', tool: step.tool || step.action, description: step.input || step.description || '' });
+            },
+          });
+        }
       } else {
         // Full path: computer-use agentLoop with tools
         if (tts !== false) speak('Bet, on it').catch(() => {});
@@ -1011,7 +1235,8 @@ function mountVoiceAssistantRoutes(app) {
       }
 
       const conversational = isConversational(command);
-      console.log(`[Voice] Stream command: "${command}" (tts: ${tts}, chat: ${conversational}, agent: ${activeAgent.name})`);
+      const brainCmd = !conversational && isBrainCommand(command);
+      console.log(`[Voice] Stream command: "${command}" (tts: ${tts}, chat: ${conversational}, brain: ${brainCmd}, agent: ${activeAgent.name})`);
 
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
@@ -1031,6 +1256,23 @@ function mountVoiceAssistantRoutes(app) {
         result = (activeAgent.llm === 'grok')
           ? await grokQuickChat(key, command)
           : await quickChat(key, command);
+      } else if (brainCmd) {
+        // Brain path: tool orchestration without screen interaction
+        if (tts !== false) speak('On it').catch(() => {});
+        sendEvent({ type: "brain_routing", command });
+        emitOverlayEvent({ type: "brain_routing", command });
+        result = await brainQuery(command);
+        if (!result) {
+          console.log('[Voice] Brain failed, falling back to agentLoop');
+          result = await agentLoop(key, command, {
+            maxIterations: maxIterations || 500,
+            systemPrompt: systemPrompt || VOICE_SYSTEM_PROMPT,
+            onStep: (step) => {
+              sendEvent({ type: "step", ...step });
+              emitOverlayEvent({ type: 'step', tool: step.tool || step.action, description: step.input || step.description || '' });
+            },
+          });
+        }
       } else {
         // FULL PATH: computer-use agentLoop with tools
         if (tts !== false) speak('Bet, on it').catch(() => {});
@@ -1084,13 +1326,115 @@ function mountVoiceAssistantRoutes(app) {
   // -----------------------------------------------------------
   app.post('/voice/speak', async (req, res) => {
     try {
-      const { text, voice, rate } = req.body;
+      const { text, voice, rate, engine } = req.body;
       if (!text) return res.status(400).json({ error: 'text required' });
-      const result = await speak(text, voice, rate);
+
+      let result;
+      const startTime = Date.now();
+
+      if (engine === 'kokoro') {
+        // Force Kokoro TTS
+        try {
+          await speakKokoro(text, voice || 'af_heart');
+          result = { success: true, text: text.slice(0, 100), engine: 'kokoro', voice: voice || 'af_heart', latency_ms: Date.now() - startTime };
+        } catch (e) {
+          return res.status(500).json({ error: 'Kokoro TTS failed: ' + e.message, engine: 'kokoro' });
+        }
+      } else if (engine === 'qwen3') {
+        // Force Qwen3 TTS
+        const ok = await speakQwen3(text);
+        if (ok) {
+          result = { success: true, text: text.slice(0, 100), engine: 'qwen3', latency_ms: Date.now() - startTime };
+        } else {
+          return res.status(500).json({ error: 'Qwen3 TTS not available or failed', engine: 'qwen3' });
+        }
+      } else if (engine === 'macos') {
+        // Force macOS say
+        result = await speak(text, voice, rate, true);
+        result.engine = 'macos';
+        result.latency_ms = Date.now() - startTime;
+      } else {
+        // Smart cascade: Kokoro -> Qwen3 -> macOS say
+        let usedEngine = 'macos';
+        try {
+          // Try Kokoro first (best quality)
+          await speakKokoro(text, voice || 'af_heart');
+          usedEngine = 'kokoro';
+          result = { success: true, text: text.slice(0, 100), engine: usedEngine, voice: voice || 'af_heart', latency_ms: Date.now() - startTime };
+        } catch (kokoroErr) {
+          // Kokoro failed, try default speak() which does Qwen3 -> macOS
+          result = await speak(text, voice, rate);
+          result.latency_ms = Date.now() - startTime;
+        }
+      }
+
       res.json(result);
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
+  });
+
+
+  
+  // Alias: /tts/speak -> /voice/speak (for backwards compatibility)
+  app.post('/tts/speak', async (req, res) => {
+    // Forward to the main speak handler
+    req.url = '/voice/speak';
+    app.handle(req, res);
+  });
+
+  // -----------------------------------------------------------
+  // TTS ENGINE STATUS (for brain integration)
+  // -----------------------------------------------------------
+  app.get('/voice/tts/engines', async (req, res) => {
+    const engines = {
+      kokoro: {
+        available: kokoroReady || false,
+        port: 7892,
+        model: 'onnx-community/Kokoro-82M-v1.0-ONNX',
+        voices: 54,
+        languages: ['en', 'ja', 'zh', 'hi', 'es', 'fr', 'it', 'pt', 'ko'],
+        quality: 'high',
+        latency: '~2.5s per sentence',
+      },
+      qwen3: {
+        available: false, // Will be checked live
+        port: 7891,
+        model: 'Qwen3-TTS',
+        voices: 1,
+        languages: ['en', 'zh'],
+        quality: 'highest',
+        latency: '~3s per sentence',
+      },
+      macos: {
+        available: true,
+        voices: getVoices().length,
+        languages: ['en', 'zh', 'hi', 'ja', 'es', 'fr', 'de', 'it', 'pt'],
+        quality: 'standard',
+        latency: '~0.5s per sentence',
+      },
+    };
+
+    // Live-check Qwen3
+    try {
+      const resp = await fetch('http://localhost:7891/health', { signal: AbortSignal.timeout(2000) });
+      if (resp.ok) engines.qwen3.available = true;
+    } catch (e) {}
+
+    // Live-check Kokoro
+    try {
+      const resp = await fetch('http://localhost:7892/health', { signal: AbortSignal.timeout(2000) });
+      if (resp.ok) {
+        const data = await resp.json();
+        engines.kokoro.available = data.model_ready || false;
+      }
+    } catch (e) {}
+
+    res.json({
+      engines,
+      default_cascade: ['kokoro', 'qwen3', 'macos'],
+      recommendation: engines.kokoro.available ? 'kokoro' : (engines.qwen3.available ? 'qwen3' : 'macos'),
+    });
   });
 
   // -----------------------------------------------------------

@@ -36,6 +36,13 @@ if [ "$response" != "200" ]; then
   recover_service "com.capy.bridge"
 fi
 
+# Check Kokoro TTS
+kokoro_response=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 http://localhost:7892/health 2>/dev/null)
+if [ "$kokoro_response" != "200" ]; then
+  echo "[$(date)] Kokoro TTS down (HTTP $kokoro_response) - recovering..." >> "$LOG"
+  recover_service "com.capy.kokoro-tts"
+fi
+
 # Check network
 if ! ping -c 1 -W 5 1.1.1.1 > /dev/null 2>&1; then
   echo "[$(date)] Network appears down - waiting..." >> "$LOG"

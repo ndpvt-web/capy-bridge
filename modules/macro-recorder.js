@@ -1,34 +1,48 @@
 /**
- * Capy Macro Recorder - Server Module
+ * Capy Macro Recorder - Server Module (Phase 2: Semantic Recording)
  *
- * Records user actions as macro steps, stores as .capymacro bundles,
- * replays via cliclick/AppleScript, and provides search/management API.
+ * Records user actions as macro steps with SEMANTIC grounding (role/label/path),
+ * stores as .capymacro bundles, replays via intelligent tier cascade.
  *
  * Architecture:
  *   Recording: Accepts events via POST /macro/record/event
- *              (Phase 2: CapyOverlay Swift pushes CGEvent tap data here)
- *              (Phase 1: Manual capture via /macro/record/capture endpoint)
+ *              Phase 2: Captures AX semantic target (role/label/path) at click coordinates
+ *              Phase 1: Manual capture via /macro/record/capture endpoint
  *   Storage:   /tmp/capy-macros/<id>/manifest.json + screenshots/
- *   Replay:    cliclick (clicks, typing, keys) + screencapture (verification)
- *   Search:    In-memory index with fuzzy name matching
+ *   Replay:    Tier 0: Semantic AX search (NEW)
+ *              Tier 1: Coordinate fallback (baseline)
+ *              Tier 2: AX JXA matching (legacy)
+ *              Tier 3: Vision AI fallback (expensive)
+ *   Search:    FTS5 index with fuzzy name matching + semantic labels
  *
  * Endpoints:
  *   POST /macro/record/start    - Start recording session
  *   POST /macro/record/stop     - Stop recording, save bundle
- *   POST /macro/record/event    - Push an event during recording
- *   POST /macro/record/capture  - Capture current screen + mouse position as a step
+ *   POST /macro/record/event    - Push an event during recording (captures semantic target)
+ *   POST /macro/record/capture  - Capture current screen + mouse position as a step (semantic)
  *   GET  /macro/list            - List all saved macros
  *   GET  /macro/:id             - Get macro details
  *   DELETE /macro/:id           - Delete macro bundle
- *   POST /macro/replay/:id     - Replay macro (blocking)
+ *   POST /macro/replay/:id     - Replay macro (blocking, semantic-first)
  *   POST /macro/replay/:id/stream - Replay macro (SSE progress)
+ *   POST /macro/:id/enrich      - Enrich existing macro with semantic data (NEW)
  *   GET  /macro/stream          - SSE event stream (pre-auth, exported)
+ *
+ * Phase 2 Changes:
+ *   - Recording captures semantic target (AXButton[Save]) not just coordinates (450,320)
+ *   - Replay uses semantic search FIRST, falls back to coordinates if needed
+ *   - Backward compatible: old coordinate-only macros still work
+ *   - New macros store both semantic + coordinate (dual encoding)
  */
 
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execSync, exec } = require('child_process');
+
+// Phase 2: Semantic action support
+const axGrounding = require('./ax-grounding');
+const semanticConverter = require('./semantic-action-converter');
 
 // Phase 3+4 modules
 const { initSearchIndex, indexMacro: fts5Index, removeFromIndex, rebuildIndex, searchFTS5, searchMacrosEnhanced, recordExecution, getRecentMacros, getLastExecutedMacroId } = require('./fts5-search');
@@ -786,34 +800,73 @@ async function replayMacro(macroId, options = {}) {
       }
     }
 
-    // Determine click target (Tier 1: coordinates, Tier 2: AX match)
+    // Determine click target (Phase 2: NEW tier system)
+    // Tier 0: Semantic AX search (NEW - Phase 2)
+    // Tier 1: Legacy coordinates (baseline)
+    // Tier 2: AX JXA matching (existing)
+    // Tier 3: Vision AI fallback (existing)
     let tier = 1;
     let targetPos = step.position ? { ...step.position } : null;
     let axResult = null;
 
-    if (['click', 'double_click'].includes(step.type) && step.axContext) {
-      // Try Tier 2: AX element matching
-      axResult = findElementByAX(step.axContext);
-      if (axResult.found) {
-        tier = 2;
-        const oldPos = targetPos ? `(${targetPos.x},${targetPos.y})` : 'none';
-        targetPos = axResult.position;
-        console.log(`[Replay] Step ${i}: Tier 2 ${axResult.method} -> (${targetPos.x},${targetPos.y}) (was ${oldPos})`);
+    if (['click', 'double_click'].includes(step.type)) {
+      // Phase 2: Try Tier 0 - Semantic AX search FIRST
+      if (step.target) {
+        try {
+          const semanticResult = await resolveSemanticAction(step);
+          if (semanticResult) {
+            tier = 0;
+            const oldPos = targetPos ? `(${targetPos.x},${targetPos.y})` : 'none';
+            targetPos = { x: semanticResult.x, y: semanticResult.y };
+            axResult = semanticResult;
+            console.log(`[Replay] Step ${i}: Tier 0 semantic ${semanticResult.method} -> (${targetPos.x},${targetPos.y}) (was ${oldPos})`);
 
-        // Self-healing: update step coordinates for future replays
-        if (step.position &&
-            (Math.abs(step.position.x - targetPos.x) > 5 || Math.abs(step.position.y - targetPos.y) > 5)) {
-          if (!step.coordinateHistory) step.coordinateHistory = [];
-          step.coordinateHistory.push({
-            position: { ...step.position },
-            updatedAt: new Date().toISOString(),
-          });
-          step.position = { ...targetPos };
-          coordinatesUpdated = true;
+            // Self-healing: update step coordinates for future replays
+            if (step.position &&
+                (Math.abs(step.position.x - targetPos.x) > 5 || Math.abs(step.position.y - targetPos.y) > 5)) {
+              if (!step.coordinateHistory) step.coordinateHistory = [];
+              step.coordinateHistory.push({
+                position: { ...step.position },
+                updatedAt: new Date().toISOString(),
+              });
+              step.position = { ...targetPos };
+              coordinatesUpdated = true;
+            }
+          } else {
+            console.log(`[Replay] Step ${i}: Tier 0 semantic search failed, trying Tier 2...`);
+          }
+        } catch (e) {
+          console.warn(`[Replay] Tier 0 semantic error: ${e.message}`);
         }
-      } else {
-        console.log(`[Replay] Step ${i}: Tier 2 miss (${axResult.method}), trying Tier 3 vision...`);
-        // Tier 3: Claude Vision AI fallback
+      }
+
+      // Try Tier 2: AX JXA element matching (if Tier 0 failed)
+      if (tier === 1 && step.axContext) {
+        axResult = findElementByAX(step.axContext);
+        if (axResult.found) {
+          tier = 2;
+          const oldPos = targetPos ? `(${targetPos.x},${targetPos.y})` : 'none';
+          targetPos = axResult.position;
+          console.log(`[Replay] Step ${i}: Tier 2 ${axResult.method} -> (${targetPos.x},${targetPos.y}) (was ${oldPos})`);
+
+          // Self-healing: update step coordinates for future replays
+          if (step.position &&
+              (Math.abs(step.position.x - targetPos.x) > 5 || Math.abs(step.position.y - targetPos.y) > 5)) {
+            if (!step.coordinateHistory) step.coordinateHistory = [];
+            step.coordinateHistory.push({
+              position: { ...step.position },
+              updatedAt: new Date().toISOString(),
+            });
+            step.position = { ...targetPos };
+            coordinatesUpdated = true;
+          }
+        } else {
+          console.log(`[Replay] Step ${i}: Tier 2 miss (${axResult.method}), trying Tier 3 vision...`);
+        }
+      }
+
+      // Try Tier 3: Vision AI fallback (if Tier 0 and Tier 2 failed)
+      if (tier === 1) {
         const AI_KEY = process.env.AI_GATEWAY_KEY || 'cc00f875633a4dca884e24f5ab6e0106';
         try {
           const visionResult = await findElementByVision(step, macroId, AI_KEY);
@@ -913,13 +966,19 @@ async function replayMacro(macroId, options = {}) {
   // Phase 3+4: Track execution for recency/context ranking
   try { recordExecution(macroId, manifest.name); } catch(e) {}
 
+  // Phase 2: Track semantic matching stats
+  const tier0Count = results.filter(r => r.tier === 0).length;
   const tier2Count = results.filter(r => r.tier === 2).length;
+  const tier3Count = results.filter(r => r.tier === 3).length;
+
   return {
     success: results.every(r => r.success),
     stepsExecuted: results.length,
     stepsSucceeded: results.filter(r => r.success).length,
     stepsFailed: results.filter(r => !r.success).length,
+    tier0Matches: tier0Count,  // Phase 2: Semantic AX matches
     tier2Matches: tier2Count,
+    tier3Matches: tier3Count,
     coordinatesHealed: coordinatesUpdated && successRate >= 0.8,
     results,
   };
@@ -928,9 +987,16 @@ async function replayMacro(macroId, options = {}) {
 function stepDescription(step) {
   switch (step.type) {
     case 'click':
+      // Phase 2: Show semantic target if available
+      if (step.target && step.target.label) {
+        return `Click ${step.target.role}[${step.target.label}]`;
+      }
       const label = step.axContext?.element?.title || `(${step.position?.x},${step.position?.y})`;
       return `Click ${label}`;
     case 'double_click':
+      if (step.target && step.target.label) {
+        return `Double-click ${step.target.role}[${step.target.label}]`;
+      }
       return `Double-click (${step.position?.x},${step.position?.y})`;
     case 'text_input':
       return `Type "${(step.text || '').slice(0, 30)}"`;
@@ -941,6 +1007,56 @@ function stepDescription(step) {
       return `Scroll ${step.deltaY > 0 ? 'down' : 'up'}`;
     default:
       return step.type;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Semantic Action Capture
+// ---------------------------------------------------------------------------
+
+/**
+ * Capture semantic action at given coordinates.
+ * Queries AX tree, extracts role/label/path for semantic replay.
+ * Returns null if no AX element found (fallback to coordinate-only).
+ *
+ * @param {number} x - Click X coordinate
+ * @param {number} y - Click Y coordinate
+ * @param {string} actionType - Action type ('click', 'type', etc.)
+ * @returns {Promise<object|null>} - SemanticAction or null
+ */
+async function captureSemanticAction(x, y, actionType) {
+  try {
+    const semantic = await semanticConverter.coordinateToSemantic(x, y, actionType);
+    return semantic;
+  } catch (error) {
+    console.warn(`[Macro] Semantic capture failed: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Resolve semantic action to current coordinates.
+ * Searches AX tree, returns current position of element.
+ * Returns null if element not found (fallback to stored coordinates).
+ *
+ * @param {object} step - Step with semantic target
+ * @returns {Promise<object|null>} - {x, y, confidence, method} or null
+ */
+async function resolveSemanticAction(step) {
+  if (!step.target) {
+    return null;
+  }
+
+  try {
+    const coords = await semanticConverter.semanticToCoordinate({
+      type: step.type,
+      target: step.target,
+      coordinates: step.position ? [step.position.x, step.position.y] : [0, 0],
+    });
+    return coords;
+  } catch (error) {
+    console.warn(`[Macro] Semantic resolution failed: ${error.message}`);
+    return null;
   }
 }
 
@@ -984,7 +1100,7 @@ function mountMacroRecorderRoutes(app) {
   // -----------------------------------------------------------
   // RECORD EVENT - Accept a single event during recording
   // -----------------------------------------------------------
-  app.post('/macro/record/event', (req, res) => {
+  app.post('/macro/record/event', async (req, res) => {
     if (!isRecording || !currentRecording) {
       return res.status(409).json({ error: 'Not recording' });
     }
@@ -1017,7 +1133,21 @@ function mountMacroRecorderRoutes(app) {
     if (deltaX !== undefined) step.deltaX = deltaX;
     if (deltaY !== undefined) step.deltaY = deltaY;
 
-    // AX context
+    // Phase 2: Capture semantic action for click/type events
+    if (position && ['click', 'double_click', 'right_click'].includes(type)) {
+      try {
+        const semantic = await captureSemanticAction(position.x, position.y, type);
+        if (semantic) {
+          step.target = semantic.target;
+          step.semanticConfidence = semantic.confidence;
+          console.log(`[Macro] Semantic capture: ${semantic.target.role}[${semantic.target.label}] (conf: ${semantic.confidence.toFixed(2)})`);
+        }
+      } catch (e) {
+        console.warn(`[Macro] Semantic capture error: ${e.message}`);
+      }
+    }
+
+    // AX context (legacy, kept for backward compatibility)
     if (axContext) step.axContext = axContext;
 
     // Screenshot (base64 from Swift, or capture now)
@@ -1035,14 +1165,14 @@ function mountMacroRecorderRoutes(app) {
     });
 
     console.log(`[Macro] Event recorded: ${type} (step ${stepCount})`);
-    res.json({ success: true, stepId: step.id, stepCount });
+    res.json({ success: true, stepId: step.id, stepCount, semantic: !!step.target });
   });
 
   // -----------------------------------------------------------
   // RECORD CAPTURE - Capture current screen state as a step
   // (Phase 1 helper: takes screenshot + gets mouse position)
   // -----------------------------------------------------------
-  app.post('/macro/record/capture', (req, res) => {
+  app.post('/macro/record/capture', async (req, res) => {
     if (!isRecording || !currentRecording) {
       return res.status(409).json({ error: 'Not recording' });
     }
@@ -1081,6 +1211,20 @@ function mountMacroRecorderRoutes(app) {
     if (key) step.key = key;
     if (modifiers) step.modifiers = modifiers;
 
+    // Phase 2: Capture semantic action at current mouse position
+    if (mousePos && ['click', 'double_click', 'right_click'].includes(type)) {
+      try {
+        const semantic = await captureSemanticAction(mousePos.x, mousePos.y, type);
+        if (semantic) {
+          step.target = semantic.target;
+          step.semanticConfidence = semantic.confidence;
+          console.log(`[Macro] Semantic capture: ${semantic.target.role}[${semantic.target.label}] (conf: ${semantic.confidence.toFixed(2)})`);
+        }
+      } catch (e) {
+        console.warn(`[Macro] Semantic capture error: ${e.message}`);
+      }
+    }
+
     currentRecording.steps.push(step);
 
     const stepCount = currentRecording.steps.length;
@@ -1098,6 +1242,7 @@ function mountMacroRecorderRoutes(app) {
       position: step.position,
       app: activeApp.name,
       windowTitle,
+      semantic: !!step.target,
     });
   });
 
@@ -1466,11 +1611,33 @@ function mountMacroRecorderRoutes(app) {
     }
   });
 
+  // Phase 2: Enrich existing macro with semantic data
+  app.post('/macro/:id/enrich', async (req, res) => {
+    const manifest = loadManifest(req.params.id);
+    if (!manifest) return res.status(404).json({ error: 'Macro not found' });
+
+    try {
+      console.log(`[Macro] Enriching macro "${manifest.name}" with semantic data...`);
+      const enriched = await semanticConverter.enrichExistingMacro(manifest);
+      saveManifest(req.params.id, enriched);
+
+      res.json({
+        success: true,
+        enriched: enriched.enriched,
+        successCount: enriched.enrichmentSuccess,
+        totalSteps: enriched.enrichmentTotal,
+        enrichmentRate: (enriched.enrichmentSuccess / enriched.enrichmentTotal * 100).toFixed(1) + '%',
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   // Init FTS5 index on startup
   initSearchIndex();
   rebuildIndex();
 
-  console.log('[MacroRecorder] Routes mounted at /macro/* (Phase 3+4 endpoints active)');
+  console.log('[MacroRecorder] Routes mounted at /macro/* (Phase 2 semantic recording active)');
 }
 
 // ---------------------------------------------------------------------------
@@ -1666,7 +1833,11 @@ module.exports = {
   searchMacros,
   // BUG-03 FIX: Bridge for computer-use actions
   recordComputerAction,
+  // Phase 2: Semantic action support
+  captureSemanticAction,
+  resolveSemanticAction,
   // Phase 3+4
   loadManifest,
   replayMacro,
 };
+

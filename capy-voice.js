@@ -45,6 +45,13 @@ const SESSION_SILENCE = '2.0';    // Session follow-ups: 2s silence = done talki
 const INTERRUPT_SILENCE = '0.8';  // Fastest for mid-execution interrupts
 const TTS_CACHE_DIR = path.join(VOICE_DIR, 'tts-cache');
 
+// Qwen3 TTS - Voice clone server (primary for English, your voice!)
+const QWEN3_TTS_HOST = 'localhost';
+const QWEN3_TTS_PORT = 7891;
+const QWEN3_CLONE_VOICE = 'nivesh';  // Your cloned voice name
+let qwen3Available = false;           // Set true after health check
+let isSpeaking = false;                // Mutex: prevents concurrent TTS playback
+
 // Regex patterns for exact wake word matching
 const WAKE_PATTERNS = [
   /hey\s+cap+y[,.:!?\s]*(.*)/i,
@@ -400,6 +407,29 @@ function setup() {
   // Auto-launch CapyStatus menu bar indicator
   launchStatusBar();
 
+  // Check Qwen3 TTS (clone voice) availability
+  checkQwen3Health().then(ok => {
+    if (ok) {
+      console.log(`[Capy Voice] Qwen3 TTS ready! Using clone voice: ${QWEN3_CLONE_VOICE}`);
+      // Regenerate TTS cache with clone voice (delete old Kokoro-generated files)
+      const cacheDir = TTS_CACHE_DIR;
+      try {
+        const existingFiles = fs.readdirSync(cacheDir).filter(f => f.endsWith('.wav'));
+        if (existingFiles.length > 0) {
+          console.log(`[Capy Voice] Regenerating ${existingFiles.length} cached phrases with clone voice...`);
+          for (const f of existingFiles) {
+            try { fs.unlinkSync(path.join(cacheDir, f)); } catch (e) {}
+          }
+          generateTTSCache().catch(e => console.warn('[Capy Voice] Cache regen failed:', e.message));
+        }
+      } catch (e) {}
+    }
+    else console.log('[Capy Voice] Qwen3 TTS not available, will use Kokoro/macOS say');
+  });
+
+  // Periodically re-check Qwen3 availability (every 60s)
+  setInterval(() => checkQwen3Health().catch(() => {}), 60000);
+
   // Load Kokoro TTS in background (listening starts immediately with macOS say fallback)
   initKokoro();
 }
@@ -544,7 +574,7 @@ async function transcribe(audioFile) {
 }
 
 // ============================================================
-// TEXT-TO-SPEECH (Cached -> Kokoro -> macOS `say` fallback)
+// TEXT-TO-SPEECH (Cached [Qwen3 clone] -> Qwen3 live -> Kokoro -> macOS `say` fallback)
 // ============================================================
 
 // Common phrases to pre-generate at startup (instant playback)
@@ -566,21 +596,36 @@ const CACHED_PHRASES = {
   "OK never mind": 'never_mind',
 };
 
-// Pre-generate TTS cache for common phrases (runs after Kokoro loads)
+// Pre-generate TTS cache for common phrases
+// Uses Qwen3 clone voice (primary) or Kokoro (fallback) to generate cached WAVs
 async function generateTTSCache() {
   fs.mkdirSync(TTS_CACHE_DIR, { recursive: true });
-  if (!kokoroReady || !kokoroTTS) return;
 
   let cached = 0;
   for (const [text, key] of Object.entries(CACHED_PHRASES)) {
     const outFile = path.join(TTS_CACHE_DIR, `${key}.wav`);
     if (fs.existsSync(outFile)) { cached++; continue; }
-    try {
-      const result = await kokoroTTS.generate(text, { voice: 'af_heart' });
-      await result.save(outFile);
-      cached++;
-    } catch (e) {
-      console.warn(`[Capy Voice] Cache failed for "${key}": ${e.message}`);
+
+    // Try Qwen3 clone voice first (your voice!)
+    if (qwen3Available) {
+      try {
+        await _generateQwen3CacheFile(text, outFile);
+        cached++;
+        continue;
+      } catch (e) {
+        console.warn(`[Capy Voice] Qwen3 cache failed for "${key}": ${e.message}`);
+      }
+    }
+
+    // Fallback: Kokoro
+    if (kokoroReady && kokoroTTS) {
+      try {
+        const result = await kokoroTTS.generate(text, { voice: 'af_heart' });
+        await result.save(outFile);
+        cached++;
+      } catch (e) {
+        console.warn(`[Capy Voice] Kokoro cache failed for "${key}": ${e.message}`);
+      }
     }
   }
   console.log(`[Capy Voice] TTS cache: ${cached}/${Object.keys(CACHED_PHRASES).length} phrases ready (instant playback)`);
@@ -615,8 +660,7 @@ async function initKokoro() {
     }
     // Pre-generate cache for common phrases
     await generateTTSCache();
-    // Test speak (should be instant from cache now)
-    speak('Kokoro voice activated').catch(e => console.warn('[Capy Voice] Test speak failed:', e.message));
+    // Kokoro loaded (no test speak to avoid overlap with other TTS)
   } catch (e) {
     console.warn('[Capy Voice] Kokoro TTS unavailable:', e.message);
     console.log('[Capy Voice] Falling back to macOS say. To enable Kokoro: npm install kokoro-js');
@@ -684,12 +728,131 @@ function sanitizeForTTS(text) {
     .trim();
 }
 
+// Qwen3 TTS - Generate speech with your cloned voice
+// Generate a Qwen3 WAV file for caching (no playback)
+async function _generateQwen3CacheFile(text, outFile) {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify({ text, clone_voice: QWEN3_CLONE_VOICE });
+    const req = require('http').request({
+      hostname: QWEN3_TTS_HOST,
+      port: QWEN3_TTS_PORT,
+      path: '/tts',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
+      timeout: 30000,
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        if (res.statusCode === 200 && buf.length > 1000) {
+          fs.writeFileSync(outFile, buf);
+          resolve();
+        } else {
+          reject(new Error(`Qwen3 returned ${res.statusCode}, ${buf.length} bytes`));
+        }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+    req.write(data);
+    req.end();
+  });
+}
+
+async function speakQwen3(text, cloneVoice = QWEN3_CLONE_VOICE) {
+  return new Promise((resolve, reject) => {
+    const postData = JSON.stringify({
+      text: text.slice(0, 500),
+      clone_voice: cloneVoice,
+    });
+
+    const req = http.request({
+      hostname: QWEN3_TTS_HOST,
+      port: QWEN3_TTS_PORT,
+      path: '/tts',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(postData),
+      },
+      timeout: 30000,
+    }, (res) => {
+      if (res.statusCode !== 200) {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => reject(new Error(`Qwen3 TTS returned ${res.statusCode}: ${Buffer.concat(chunks).toString().slice(0, 200)}`)));
+        return;
+      }
+
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => {
+        const wavBuffer = Buffer.concat(chunks);
+        const outFile = path.join(VOICE_DIR, `tts-qwen3-${Date.now()}.wav`);
+        fs.writeFileSync(outFile, wavBuffer);
+
+        exec(`afplay "${outFile}"`, { timeout: 30000 }, (err) => {
+          if (err) console.warn('[Capy Voice] afplay error:', err.message);
+          try { fs.unlinkSync(outFile); } catch (e) {}
+          resolve();
+        });
+      });
+    });
+
+    req.on('error', (e) => reject(e));
+    req.on('timeout', () => { req.destroy(); reject(new Error('Qwen3 TTS timeout')); });
+    req.write(postData);
+    req.end();
+  });
+}
+
+// Check if Qwen3 TTS server is available
+async function checkQwen3Health() {
+  return new Promise((resolve) => {
+    const req = http.request({
+      hostname: QWEN3_TTS_HOST,
+      port: QWEN3_TTS_PORT,
+      path: '/health',
+      method: 'GET',
+      timeout: 3000,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        try {
+          const data = JSON.parse(Buffer.concat(chunks).toString());
+          qwen3Available = data.status === 'ok' && data.model_ready === true;
+          resolve(qwen3Available);
+        } catch (e) { qwen3Available = false; resolve(false); }
+      });
+    });
+    req.on('error', () => { qwen3Available = false; resolve(false); });
+    req.on('timeout', () => { req.destroy(); qwen3Available = false; resolve(false); });
+    req.end();
+  });
+}
+
+// Stop any currently playing speech (kills afplay and say processes)
+function stopCurrentSpeech() {
+  try {
+    require('child_process').execSync('killall afplay 2>/dev/null; killall say 2>/dev/null', { timeout: 2000 });
+  } catch (e) {} // Ignore if nothing to kill
+}
+
 async function speak(text) {
   if (!text) return;
 
   // Clean text for speech (strip emojis, markdown, special chars)
   text = sanitizeForTTS(text);
   if (!text) return;
+
+  // Mutex: wait for any current speech to finish, or kill it if we're interrupting
+  if (isSpeaking) {
+    stopCurrentSpeech();
+    await new Promise(r => setTimeout(r, 100)); // Brief pause for process cleanup
+  }
+  isSpeaking = true;
 
   // Detect language from text content
   const lang = detectLanguage(text);
@@ -702,6 +865,7 @@ async function speak(text) {
       if (fs.existsSync(cachedFile)) {
         console.log(`[Capy Voice] Speaking (cached): "${text.slice(0, 40)}"`);
         await playCachedWav(cachedFile);
+        isSpeaking = false;
         return;
       }
     }
@@ -733,6 +897,7 @@ async function speak(text) {
     await new Promise((resolve) => {
       exec(`say -v "Meijia" '${safe}'`, { timeout: 30000 }, () => resolve());
     });
+    isSpeaking = false;
     return;
   }
 
@@ -743,13 +908,29 @@ async function speak(text) {
     await new Promise((resolve) => {
       exec(`say -v "${HINDI_VOICE}" '${safe}'`, { timeout: 30000 }, () => resolve());
     });
+    isSpeaking = false;
     return;
   }
 
-  // 4. ENGLISH: Kokoro af_heart (high quality neural voice)
+  // 4. ENGLISH: Qwen3 clone voice (primary) -> Kokoro (fallback)
+  // Try Qwen3 TTS with your cloned voice first
+  if (qwen3Available) {
+    try {
+      console.log(`[Capy Voice] Speaking English via Qwen3 clone (${QWEN3_CLONE_VOICE}): "${text.slice(0, 50)}"`);
+      await speakQwen3(text);
+      isSpeaking = false;
+      return;
+    } catch (e) {
+      console.warn('[Capy Voice] Qwen3 TTS error, falling back to Kokoro:', e.message);
+      // Re-check health in background (server may have gone down)
+      checkQwen3Health().catch(() => {});
+    }
+  }
+
+  // Fallback: Kokoro af_heart (neural voice, not your clone)
   if (kokoroReady && kokoroTTS) {
     try {
-      console.log(`[Capy Voice] Speaking English via Kokoro: "${text.slice(0, 50)}"`);
+      console.log(`[Capy Voice] Speaking English via Kokoro (fallback): "${text.slice(0, 50)}"`);
       const outFile = path.join(VOICE_DIR, `tts-output-${Date.now()}.wav`);
       const result = await kokoroTTS.generate(text.slice(0, 300), { voice: (activeAgent && activeAgent.lang === 'en') ? activeAgent.voice : 'af_heart' });
       await result.save(outFile);
@@ -760,6 +941,7 @@ async function speak(text) {
           resolve();
         });
       });
+      isSpeaking = false;
       return;
     } catch (e) {
       console.warn('[Capy Voice] Kokoro error, falling back:', e.message);
@@ -772,16 +954,23 @@ async function speak(text) {
   await new Promise((resolve) => {
     exec(`say -v "${VOICE}" -r ${VOICE_RATE} '${safe}'`, { timeout: 30000 }, () => resolve());
   });
+  isSpeaking = false;
 }
 
 // Non-blocking speak for acknowledgments (fire-and-forget, returns immediately)
 function speakNonBlocking(text) {
+  if (isSpeaking) {
+    stopCurrentSpeech();
+  }
   const cacheKey = CACHED_PHRASES[text];
   if (cacheKey) {
     const cachedFile = path.join(TTS_CACHE_DIR, `${cacheKey}.wav`);
     if (fs.existsSync(cachedFile)) {
       console.log(`[Capy Voice] Speaking (cached, non-blocking): "${text.slice(0, 40)}"`);
+      isSpeaking = true;
       playCachedWavNonBlocking(cachedFile);
+      // Release mutex after estimated playback time (1.5s for short phrases)
+      setTimeout(() => { isSpeaking = false; }, 1500);
       return true;
     }
   }
@@ -1341,7 +1530,7 @@ async function mainLoop() {
   console.log('    (then) "That\'s all, bye"');
   console.log('');
   console.log(`  STT Engine  : ${whisperCppPath ? 'LOCAL (whisper-cpp)' : 'CLOUD (Whisper API)'}`);
-  console.log(`  TTS Engine  : ${kokoroReady ? 'Kokoro (neural)' : 'macOS say (Kokoro loading...)'}`);
+  console.log(`  TTS Engine  : ${qwen3Available ? `Qwen3 clone (${QWEN3_CLONE_VOICE})` : kokoroReady ? 'Kokoro (neural)' : 'macOS say (loading...)'}`);
   console.log(`  Classifier  : Heuristic + Sonnet 4.6 LLM (prevents false activations)`);
   console.log(`  Bridge      : localhost:${BRIDGE_PORT}`);
   console.log(`  Session     : ${SESSION_TIMEOUT_MS / 1000}s timeout, interruptible`);

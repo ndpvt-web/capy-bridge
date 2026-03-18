@@ -1,4 +1,12 @@
 #!/bin/bash
+
+# Source .env for CAPY_BRIDGE_TOKEN (fix: launchd does not inherit shell env)
+if [ -f "$HOME/capy-bridge/.env" ]; then
+  set -a
+  source "$HOME/capy-bridge/.env"
+  set +a
+fi
+
 # ============================================================
 # Capy Bridge Server - Forever Daemon
 # Keeps the server running 24/7, auto-restarts on crash.

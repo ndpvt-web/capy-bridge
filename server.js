@@ -1,748 +1,471 @@
 #!/usr/bin/env node
+// capy-bridge server v1.1.0
+// ZERO npm dependencies -- uses only Node.js built-in modules
+// Modules: http, child_process, fs, path, crypto, os
 
-/**
- * Capy Bridge Server
- *
- * Local bridge running on your Mac that exposes:
- * - Terminal command execution
- * - File system operations
- * - Browser control (Playwright + Chrome Extension)
- * - macOS system features (clipboard, screenshots, notifications)
- * - Instagram multi-account management (30+ accounts)
- *
- * Secured with Bearer token auth. Exposed via Cloudflare Tunnel.
- */
-
-require('dotenv').config();
-
-const express = require('express');
-const cors = require('cors');
 const http = require('http');
-const path = require('path');
+const { spawn } = require('child_process');
 const fs = require('fs');
-const multer = require('multer');
+const path = require('path');
+const crypto = require('crypto');
+const os = require('os');
+const { loadModules, matchParamRoute, getOverlayStreamHandler } = require('./module-loader');
 
-const { authMiddleware, authWebSocket, generateToken } = require('./modules/auth');
-const { execCommand, execStreaming } = require('./modules/terminal');
-const { readFile, writeFile, listDir, deleteFile, searchFiles, grepFiles } = require('./modules/files');
-const browser = require('./modules/browser-playwright');
-const system = require('./modules/system');
-const chromeBridge = require('./modules/chrome-bridge');
-const { mountInstagramRoutes } = require('./modules/instagram/routes');
-const { mountProxyRoutes } = require('./modules/proxy-farm/routes');
-const { mountCapyClawRoutes } = require('./modules/capyclaw');
-const { mountComputerUseRoutes, setMacroRecorder } = require('./modules/computer-use');
-const { mountVoiceAssistantRoutes, handleOverlayStream, emitOverlayEvent } = require('./modules/voice-assistant');
-const { mountLearningRoutes } = require('./modules/learning');
-const { mountMacroRecorderRoutes, handleMacroStream, setOverlayEmitter, recordComputerAction } = require('./modules/macro-recorder');
-const { mountMeetingNotesRoutes } = require('./modules/meeting-notes');
-const { mountMeetingProxyRoutes } = require('./modules/meeting-proxy');
+// --- Configuration ---
+const PORT = parseInt(process.env.CAPY_BRIDGE_PORT || '7888', 10);
+const HOME = os.homedir();
+const MAX_BODY = 50 * 1024 * 1024;
+const MAX_TIMEOUT = 120000;
+const VERSION = '1.1.0';
+const BRIDGE_DIR = __dirname;
 
-// --- Config ---
-const PORT = process.env.CAPY_BRIDGE_PORT || 7888;
-const VERBOSE = process.argv.includes('--verbose');
-
-// Generate token if not set
-if (!process.env.CAPY_BRIDGE_TOKEN) {
-  const token = generateToken();
-  process.env.CAPY_BRIDGE_TOKEN = token;
-
-  // Save to .env file
-  const envPath = path.join(__dirname, '.env');
-  const envLine = `CAPY_BRIDGE_TOKEN=${token}\n`;
-  if (fs.existsSync(envPath)) {
-    fs.appendFileSync(envPath, envLine);
-  } else {
-    fs.writeFileSync(envPath, envLine);
+// --- Token Management ---
+function loadToken() {
+  if (process.env.CAPY_BRIDGE_TOKEN) return process.env.CAPY_BRIDGE_TOKEN;
+  const tokenPath = path.join(__dirname, '.token');
+  try {
+    return fs.readFileSync(tokenPath, 'utf8').trim();
+  } catch {
+    const token = 'capy_' + crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(tokenPath, token, { mode: 0o600 });
+    console.log('');
+    console.log('  NEW TOKEN GENERATED (save this!)');
+    console.log('  ' + token);
+    console.log('');
+    return token;
   }
-  console.log('\n=== CAPY BRIDGE TOKEN (save this!) ===');
-  console.log(token);
-  console.log('======================================\n');
-  console.log('Token saved to .env file.\n');
+}
+const TOKEN = loadToken();
+
+// --- Safety: Blocked Commands ---
+const BLOCKED = [
+  /rm\s+-rf\s+\/(?!\w)/, /mkfs\./, /dd\s+if=.*of=\/dev/,
+  /:()\s*\{\s*:\|:&\s*\};:/, />\s*\/dev\/sda/,
+];
+function isBlocked(cmd) { return BLOCKED.some(p => p.test(cmd)); }
+
+// --- Path Validation ---
+function validatePath(p) {
+  const resolved = path.resolve(p.replace(/^~/, HOME));
+  if (!resolved.startsWith(HOME) && !resolved.startsWith('/tmp') && !resolved.startsWith('/var')) {
+    throw new Error('Access denied: path must be within home or /tmp');
+  }
+  return resolved;
 }
 
-// --- Express App ---
-const app = express();
-const server = http.createServer(app);
-
-app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true }));
-
-// File upload support
-const upload = multer({ dest: '/tmp/capy-bridge-uploads/' });
-
-// Logging middleware
-if (VERBOSE) {
-  app.use((req, res, next) => {
-    console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
-    next();
+// --- HTTP Helpers ---
+function parseBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    let size = 0;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > MAX_BODY) { reject(new Error('Body too large')); req.destroy(); return; }
+      data += chunk;
+    });
+    req.on('end', () => {
+      try { resolve(data ? JSON.parse(data) : {}); }
+      catch { reject(new Error('Invalid JSON')); }
+    });
+    req.on('error', reject);
   });
 }
 
-// --- Dashboards (no auth, token passed in query) ---
-app.get('/dashboard', (req, res) => {
-  res.sendFile(path.join(__dirname, 'dashboard.html'));
-});
-app.get('/claw', (req, res) => {
-  res.sendFile(path.join(__dirname, 'capyclaw-dashboard.html'));
-});
-app.get('/voice', (req, res) => {
-  res.sendFile(path.join(__dirname, 'voice.html'));
-});
-app.get('/voice/overlay', (req, res) => {
-  res.sendFile(path.join(__dirname, 'voice-overlay.html'));
-});
-// Native overlay SSE stream (before auth — EventSource API cannot send Authorization headers)
-// PROOF (Pre-Auth Placement):
-//   EventSource (SSE client) only supports URL and withCredentials options.
-//   It does NOT support custom HTTP headers (W3C spec limitation).
-//   The authMiddleware requires Authorization: Bearer <token> in headers.
-//   Therefore: this endpoint must be placed before authMiddleware.
-//   Token validation uses authWebSocket() which validates query params. QED.
-app.get('/voice/overlay/stream', (req, res) => {
-  if (!authWebSocket(req)) {
-    return res.status(401).json({ error: 'unauthorized' });
-  }
-  handleOverlayStream(req, res);
-});
-// Macro recorder SSE stream (before auth - same EventSource limitation as voice overlay)
-app.get('/macro/stream', (req, res) => {
-  if (!authWebSocket(req)) {
-    return res.status(401).json({ error: 'unauthorized' });
-  }
-  handleMacroStream(req, res);
-});
-app.get('/trajectories', (req, res, next) => {
-  // If HTML requested (browser), redirect to dashboard; otherwise pass to API route
-  if (req.accepts('html') && !req.accepts('json')) {
-    return res.redirect('/trajectory-dashboard');
-  }
-  next();
-});
-
-// --- Health (no auth) ---
-app.get('/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    version: '1.0.0',
-    uptime: process.uptime(),
-    chromeExtension: chromeBridge.isConnected(),
+function send(res, code, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(code, {
+    'Content-Type': 'application/json',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
   });
-});
+  res.end(body);
+}
 
-// --- All other routes require auth ---
-app.use(authMiddleware);
-
-// ================================
-// TERMINAL
-// ================================
-app.post('/terminal/exec', async (req, res) => {
+function authenticate(req) {
+  const h = req.headers.authorization;
+  if (!h || !h.startsWith('Bearer ')) return false;
+  const provided = h.slice(7);
   try {
-    const { command, cwd, timeout } = req.body;
-    if (!command) return res.status(400).json({ error: 'command required' });
+    return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(TOKEN));
+  } catch { return false; }
+}
 
-    const result = await execCommand(command, { cwd, timeout });
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+// --- Command Execution ---
+function execCommand(command, opts = {}) {
+  return new Promise((resolve, reject) => {
+    if (isBlocked(command)) return reject(new Error('Command blocked for safety'));
+    const cwd = opts.cwd || HOME;
+    const timeout = Math.min(opts.timeout || 30000, MAX_TIMEOUT);
+    let stdout = '', stderr = '', killed = false;
+    const child = spawn('/bin/zsh', ['-l', '-c', command], {
+      cwd, timeout, env: { ...process.env, HOME },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.on('data', d => { stdout += d; });
+    child.stderr.on('data', d => { stderr += d; });
+    child.on('close', code => {
+      resolve({ success: code === 0, exitCode: code, stdout: stdout.trimEnd(), stderr: stderr.trimEnd() });
+    });
+    child.on('error', err => {
+      resolve({ success: false, exitCode: -1, stdout, stderr: err.message });
+    });
+    setTimeout(() => { if (!child.killed) { child.kill('SIGTERM'); killed = true; } }, timeout);
+  });
+}
 
-// ================================
-// FILE SYSTEM
-// ================================
-app.post('/files/read', async (req, res) => {
+// --- Route Handlers ---
+const routes = {};
+
+// Health (no auth required)
+routes['GET /health'] = async (req, res) => {
+  send(res, 200, {
+    status: 'ok', version: VERSION, uptime: process.uptime(),
+    platform: os.platform(), arch: os.arch(), hostname: os.hostname(),
+    node: process.version, timestamp: new Date().toISOString(),
+    memory: { total: os.totalmem(), free: os.freemem() },
+    cpus: os.cpus().length,
+  });
+};
+
+// System info
+routes['GET /system/info'] = async (req, res) => {
+  const info = {
+    hostname: os.hostname(), platform: os.platform(), arch: os.arch(),
+    release: os.release(), cpus: os.cpus().length,
+    memory: { total: os.totalmem(), free: os.freemem(), used: os.totalmem() - os.freemem() },
+    uptime: os.uptime(), user: os.userInfo().username, home: HOME,
+    shell: process.env.SHELL || '/bin/zsh',
+  };
+  try { info.macosVersion = fs.readFileSync('/System/Library/CoreServices/SystemVersion.plist', 'utf8').match(/<string>(\d+\.\d+\.?\d*)<\/string>/)?.[1]; } catch {}
+  try { const r = await execCommand('xcodebuild -version 2>/dev/null | head -1'); info.xcode = r.success ? r.stdout : null; } catch {}
+  try { const r = await execCommand('sw_vers -productName'); info.productName = r.success ? r.stdout : null; } catch {}
+  send(res, 200, info);
+};
+
+// Terminal execution
+routes['POST /terminal/exec'] = async (req, res) => {
+  const { command, cwd, timeout } = await parseBody(req);
+  if (!command) return send(res, 400, { error: 'Missing: command' });
+  const result = await execCommand(command, { cwd, timeout });
+  send(res, 200, result);
+};
+
+// File read
+routes['POST /files/read'] = async (req, res) => {
+  const { path: p, encoding = 'utf8' } = await parseBody(req);
+  if (!p) return send(res, 400, { error: 'Missing: path' });
   try {
-    const { path: filePath, binary } = req.body;
-    if (!filePath) return res.status(400).json({ error: 'path required' });
+    const resolved = validatePath(p);
+    const stat = fs.statSync(resolved);
+    const content = fs.readFileSync(resolved, encoding === 'base64' ? null : encoding);
+    send(res, 200, {
+      success: true, path: resolved,
+      content: encoding === 'base64' ? content.toString('base64') : content,
+      size: stat.size, modified: stat.mtime.toISOString(),
+    });
+  } catch (e) { send(res, 404, { success: false, error: e.message }); }
+};
 
-    const result = await readFile(filePath, { binary });
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/files/write', async (req, res) => {
+// File write
+routes['POST /files/write'] = async (req, res) => {
+  const { path: p, content, encoding = 'utf8', mkdir: mkd = true } = await parseBody(req);
+  if (!p || content === undefined) return send(res, 400, { error: 'Missing: path or content' });
   try {
-    const { path: filePath, content, encoding } = req.body;
-    if (!filePath || content === undefined) {
-      return res.status(400).json({ error: 'path and content required' });
-    }
+    const resolved = validatePath(p);
+    if (mkd) fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    const buf = encoding === 'base64' ? Buffer.from(content, 'base64') : content;
+    fs.writeFileSync(resolved, buf, encoding === 'base64' ? undefined : encoding);
+    send(res, 200, { success: true, path: resolved, size: Buffer.byteLength(buf) });
+  } catch (e) { send(res, 500, { success: false, error: e.message }); }
+};
 
-    const result = await writeFile(filePath, content, { encoding });
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/files/list', async (req, res) => {
+// File list
+routes['POST /files/list'] = async (req, res) => {
+  const { path: p = '~', details = false } = await parseBody(req);
   try {
-    const { path: dirPath, details } = req.body;
-    const result = await listDir(dirPath || process.env.HOME, { details });
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+    const resolved = validatePath(p);
+    const entries = fs.readdirSync(resolved, { withFileTypes: true });
+    const items = entries.map(e => {
+      const item = { name: e.name, type: e.isDirectory() ? 'directory' : 'file', path: path.join(resolved, e.name) };
+      if (details) {
+        try { const s = fs.statSync(item.path); item.size = s.size; item.modified = s.mtime.toISOString(); } catch {}
+      }
+      return item;
+    });
+    send(res, 200, { success: true, items });
+  } catch (e) { send(res, 500, { success: false, error: e.message }); }
+};
 
-app.post('/files/delete', async (req, res) => {
+// File delete
+routes['POST /files/delete'] = async (req, res) => {
+  const { path: p } = await parseBody(req);
+  if (!p) return send(res, 400, { error: 'Missing: path' });
   try {
-    const { path: filePath } = req.body;
-    if (!filePath) return res.status(400).json({ error: 'path required' });
+    const resolved = validatePath(p);
+    fs.rmSync(resolved, { recursive: true });
+    send(res, 200, { success: true, path: resolved });
+  } catch (e) { send(res, 500, { success: false, error: e.message }); }
+};
 
-    const result = await deleteFile(filePath);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+// Tunnel URL tracking + auto-reconnect callback
+let tunnelUrl = null;
+let callbackUrl = null;
 
-app.post('/files/search', async (req, res) => {
+// Load saved callback URL (persisted across restarts)
+function loadCallbackUrl() {
+  const cbPath = path.join(BRIDGE_DIR, '.callback-url');
+  try { return fs.readFileSync(cbPath, 'utf8').trim(); } catch { return null; }
+}
+function saveCallbackUrl(url) {
+  const cbPath = path.join(BRIDGE_DIR, '.callback-url');
+  try { fs.writeFileSync(cbPath, url, { mode: 0o600 }); } catch {}
+}
+callbackUrl = loadCallbackUrl();
+
+// Send tunnel URL to HappyCapy callback
+function sendCallback(url) {
+  if (!callbackUrl) return;
+  const payload = JSON.stringify({
+    tunnel_url: url,
+    token: TOKEN,
+    hostname: os.hostname(),
+    arch: os.arch(),
+    timestamp: new Date().toISOString(),
+    event: 'tunnel_url_changed',
+  });
+  const parsedUrl = new URL(callbackUrl);
+  const options = {
+    hostname: parsedUrl.hostname,
+    port: parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80),
+    path: parsedUrl.pathname,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+    timeout: 15000,
+  };
+  const mod = parsedUrl.protocol === 'https:' ? require('https') : http;
+  const req = mod.request(options, (res) => {
+    let body = '';
+    res.on('data', c => { body += c; });
+    res.on('end', () => {
+      if (res.statusCode === 200) {
+        console.log('[callback] Auto-reconnect sent to HappyCapy');
+      } else {
+        console.log('[callback] Response: ' + res.statusCode + ' ' + body);
+      }
+    });
+  });
+  req.on('error', (e) => { console.log('[callback] Failed: ' + e.message); });
+  req.on('timeout', () => { req.destroy(); console.log('[callback] Timeout'); });
+  req.write(payload);
+  req.end();
+}
+
+// Update tunnel URL and notify
+function updateTunnelUrl(url) {
+  if (url === tunnelUrl) return;
+  const oldUrl = tunnelUrl;
+  tunnelUrl = url;
+  // Save to file
+  try { fs.writeFileSync(path.join(BRIDGE_DIR, '.tunnel-url'), url); } catch {}
+  // Update CONNECTION_INFO.txt
   try {
-    const { directory, pattern } = req.body;
-    const results = await searchFiles(directory || process.env.HOME, pattern || '*');
-    res.json({ files: results });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+    const info = 'CAPY BRIDGE CONNECTION INFO' +
+      '\n============================' +
+      '\nTunnel URL: ' + url +
+      '\nToken: ' + TOKEN +
+      '\nPort: ' + PORT +
+      '\nUpdated: ' + new Date().toISOString() +
+      '\n';
+    fs.writeFileSync(path.join(BRIDGE_DIR, 'CONNECTION_INFO.txt'), info);
+  } catch {}
+  console.log('[tunnel] URL changed: ' + url);
+  if (oldUrl) { console.log('[tunnel] (was: ' + oldUrl + ')'); }
+  // Auto-send callback to HappyCapy
+  sendCallback(url);
+}
 
-app.post('/files/grep', async (req, res) => {
-  try {
-    const { directory, pattern, glob } = req.body;
-    if (!pattern) return res.status(400).json({ error: 'pattern required' });
+routes['POST /tunnel-url'] = async (req, res) => {
+  const { url } = await parseBody(req);
+  if (url) { updateTunnelUrl(url); }
+  send(res, 200, { tunnelUrl });
+};
+routes['GET /tunnel-url'] = async (req, res) => { send(res, 200, { tunnelUrl }); };
 
-    const results = await grepFiles(directory || process.env.HOME, pattern, glob);
-    res.json({ files: results });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+// Callback URL management
+routes['POST /callback-url'] = async (req, res) => {
+  const { url } = await parseBody(req);
+  if (url) { callbackUrl = url; saveCallbackUrl(url); console.log('[callback] URL set: ' + url); }
+  send(res, 200, { callbackUrl: callbackUrl ? callbackUrl.substring(0, 40) + '...' : null });
+};
+routes['GET /callback-url'] = async (req, res) => {
+  send(res, 200, { callbackUrl: callbackUrl ? 'configured' : null });
+};
 
-app.post('/files/upload', upload.single('file'), async (req, res) => {
-  try {
-    const { destination } = req.body;
-    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+// Server restart
+routes['POST /restart'] = async (req, res) => {
+  send(res, 200, { success: true, message: 'Restarting in 1s...' });
+  setTimeout(() => process.exit(0), 1000);
+};
 
-    if (destination) {
-      const dest = path.resolve(destination);
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.renameSync(req.file.path, dest);
-      res.json({ path: dest, size: req.file.size });
-    } else {
-      res.json({ path: req.file.path, size: req.file.size });
-    }
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
+// --- Tunnel Log Watcher ---
+// Watches the cloudflared log file for new tunnel URLs.
+// When cloudflared restarts (via launchd), it writes a new URL to the log.
+// This watcher detects it and auto-updates + auto-sends callback.
+function startTunnelWatcher() {
+  const logFiles = [
+    path.join(BRIDGE_DIR, 'logs', 'tunnel-launchd.error.log'),
+    path.join(BRIDGE_DIR, 'logs', 'tunnel-launchd.log'),
+    path.join(BRIDGE_DIR, 'logs', 'tunnel-direct.log'),
+    path.join(BRIDGE_DIR, 'logs', 'tunnel.log'),
+  ];
+  const urlPattern = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/g;
+  const watchedFiles = new Map();
 
-// ================================
-// BROWSER (Playwright)
-// ================================
-app.post('/browser/launch', async (req, res) => {
-  try {
-    const result = await browser.launch(req.body);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/browser/navigate', async (req, res) => {
-  try {
-    const { url } = req.body;
-    if (!url) return res.status(400).json({ error: 'url required' });
-
-    const result = await browser.navigate(url);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/browser/screenshot', async (req, res) => {
-  try {
-    const filepath = await browser.takeScreenshot(req.body);
-    // Return the screenshot as base64
-    const data = fs.readFileSync(filepath);
-    res.json({ path: filepath, base64: data.toString('base64') });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/browser/click', async (req, res) => {
-  try {
-    const result = await browser.click(req.body.selector);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/browser/type', async (req, res) => {
-  try {
-    const result = await browser.type(req.body.selector, req.body.text);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/browser/extract', async (req, res) => {
-  try {
-    const result = await browser.extractText(req.body.selector);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/browser/evaluate', async (req, res) => {
-  try {
-    const result = await browser.evaluate(req.body.code);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/browser/scroll', async (req, res) => {
-  try {
-    const result = await browser.scroll(req.body.direction, req.body.amount);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/browser/tabs', async (req, res) => {
-  try {
-    const result = await browser.getPages();
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/browser/tab', async (req, res) => {
-  try {
-    const result = await browser.switchTab(req.body.index);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/browser/new-tab', async (req, res) => {
-  try {
-    const result = await browser.newTab(req.body.url);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/browser/close', async (req, res) => {
-  try {
-    const result = await browser.close();
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// ================================
-// CHROME EXTENSION (your real Chrome)
-// Generic relay: any action supported by the extension
-// ================================
-app.get('/chrome/status', (req, res) => {
-  res.json({ connected: chromeBridge.isConnected() });
-});
-
-// Generic command relay - send any action to the extension
-app.post('/chrome/cmd', async (req, res) => {
-  try {
-    const { action, ...params } = req.body;
-    if (!action) return res.status(400).json({ error: 'action required' });
-    const timeout = params.timeout || 30000;
-    delete params.timeout;
-    const result = await chromeBridge.sendToChrome(action, params, timeout);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Convenience routes for common operations
-app.get('/chrome/tabs', async (req, res) => {
-  try { res.json(await chromeBridge.getTabs()); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/new-tab', async (req, res) => {
-  try { res.json(await chromeBridge.createTab(req.body.url, req.body.active)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/navigate', async (req, res) => {
-  try { res.json(await chromeBridge.navigateTab(req.body.tabId, req.body.url)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/close-tab', async (req, res) => {
-  try { res.json(await chromeBridge.closeTab(req.body.tabId)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/screenshot', async (req, res) => {
-  try { res.json(await chromeBridge.captureTab(req.body.tabId)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/content', async (req, res) => {
-  try { res.json(await chromeBridge.getPageContent(req.body.tabId)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/find-elements', async (req, res) => {
-  try { res.json(await chromeBridge.findElements(req.body.tabId, req.body.selector, req.body.limit)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/find-by-text', async (req, res) => {
-  try { res.json(await chromeBridge.findByText(req.body.tabId, req.body.text, req.body.tagFilter, req.body.exact)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/click', async (req, res) => {
-  try { res.json(await chromeBridge.click(req.body.tabId, req.body.selector, req.body.index)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/click-by-text', async (req, res) => {
-  try { res.json(await chromeBridge.clickByText(req.body.tabId, req.body.text, req.body.tagFilter)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/fill', async (req, res) => {
-  try { res.json(await chromeBridge.fill(req.body.tabId, req.body.selector, req.body.value, req.body.index)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/clear-and-fill', async (req, res) => {
-  try { res.json(await chromeBridge.clearAndFill(req.body.tabId, req.body.selector, req.body.value, req.body.index)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/wait-for-element', async (req, res) => {
-  try { res.json(await chromeBridge.waitForElement(req.body.tabId, req.body.selector, req.body)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/wait-for-text', async (req, res) => {
-  try { res.json(await chromeBridge.waitForText(req.body.tabId, req.body.text, req.body)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/wait-for-navigation', async (req, res) => {
-  try { res.json(await chromeBridge.waitForNavigation(req.body.tabId, req.body.originalUrl, req.body)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/set-file', async (req, res) => {
-  try { res.json(await chromeBridge.setFileInput(req.body.tabId, req.body.base64Data, req.body.fileName, req.body.mimeType, req.body.selector)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/set-files-multiple', async (req, res) => {
-  try { res.json(await chromeBridge.setFileInputMultiple(req.body.tabId, req.body.files, req.body.selector)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/execute', async (req, res) => {
-  try { res.json(await chromeBridge.executeScript(req.body.tabId, req.body.code)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/press-key', async (req, res) => {
-  try { res.json(await chromeBridge.pressKey(req.body.tabId, req.body.key, req.body.selector)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/scroll', async (req, res) => {
-  try { res.json(await chromeBridge.scroll(req.body.tabId, req.body.direction, req.body.amount, req.body.selector)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-app.post('/chrome/insert-text', async (req, res) => {
-  try { res.json(await chromeBridge.insertText(req.body.tabId, req.body.selector, req.body.text, req.body.clear)); }
-  catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-// ================================
-// SYSTEM (macOS)
-// ================================
-app.get('/system/info', async (req, res) => {
-  try {
-    const result = await system.systemInfo();
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/system/screenshot', async (req, res) => {
-  try {
-    const result = await system.screenshot(req.body);
-    // Return as base64
-    const data = fs.readFileSync(result.path);
-    res.json({ path: result.path, base64: data.toString('base64') });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/system/clipboard', async (req, res) => {
-  try {
-    const result = await system.clipboardRead();
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/system/clipboard', async (req, res) => {
-  try {
-    const result = await system.clipboardWrite(req.body.text);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/system/notify', async (req, res) => {
-  try {
-    const { title, message } = req.body;
-    const result = await system.notify(title || 'Capy Bridge', message || '');
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.post('/system/open', async (req, res) => {
-  try {
-    const result = await system.open(req.body.target);
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/system/processes', async (req, res) => {
-  try {
-    const result = await system.processes();
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/system/active-window', async (req, res) => {
-  try {
-    const result = await system.activeWindow();
-    res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// ================================
-// Proxy Farm (free cloud VPS + IPv6 rotation)
-// ================================
-mountProxyRoutes(app);
-
-// ================================
-// Instagram Multi-Account Management
-// ================================
-mountInstagramRoutes(app);
-
-// ================================
-// CapyClaw - 24/7 Instagram Manager
-// ================================
-mountCapyClawRoutes(app);
-
-// ================================
-// SOTA Computer Use Agent (Opus 4.6)
-// ================================
-mountComputerUseRoutes(app);
-
-// ================================
-// Hey Capy Voice Assistant
-// ================================
-mountVoiceAssistantRoutes(app);
-
-// ================================
-// Self-Improving Learning Engine
-// ================================
-mountLearningRoutes(app);
-
-// ================================
-// Capy Macro Recorder
-// ================================
-mountMacroRecorderRoutes(app);
-
-// Meeting notes — continuous recording, transcription, AI-structured notes
-mountMeetingNotesRoutes(app);
-
-// Meeting proxy — AI speaks in Zoom/Meet on your behalf
-mountMeetingProxyRoutes(app);
-
-// Cross-bus: forward macro recording_step events to overlay SSE
-setOverlayEmitter(emitOverlayEvent);
-
-// BUG-03 FIX: Bridge computer-use actions into macro recording
-setMacroRecorder(recordComputerAction);
-
-
-// ================================
-// HOT RELOAD (update code without restart)
-// ================================
-app.post('/reload', (req, res) => {
-  const { module: modName } = req.body;
-  try {
-    const modPath = modName
-      ? path.resolve(__dirname, 'modules', modName)
-      : null;
-
-    if (modPath) {
-      // Clear specific module from require cache
-      const resolved = require.resolve(modPath);
-      delete require.cache[resolved];
-      console.log(`[Reload] Cleared cache for: ${resolved}`);
-      res.json({ reloaded: modName, path: resolved });
-    } else {
-      // Clear ALL modules from cache (nuclear option)
-      const cleared = [];
-      for (const key of Object.keys(require.cache)) {
-        if (key.includes('/capy-bridge/modules/')) {
-          delete require.cache[key];
-          cleared.push(key.split('/').pop());
+  function scanLog(filePath) {
+    try {
+      const content = fs.readFileSync(filePath, 'utf8');
+      const matches = content.match(urlPattern);
+      if (matches && matches.length > 0) {
+        const latest = matches[matches.length - 1];
+        if (latest !== tunnelUrl) {
+          updateTunnelUrl(latest);
         }
       }
-      console.log(`[Reload] Cleared ${cleared.length} modules from cache`);
-      res.json({ reloaded: 'all', cleared });
-    }
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    } catch {}
   }
-});
 
-// Graceful restart (exit 0 -> run-forever.sh auto-restarts, tunnel stays alive)
-app.post('/restart', (req, res) => {
-  console.log('[Server] Restart requested (exit 0 -> daemon will restart)');
-  res.json({ status: 'restarting' });
-  setTimeout(() => process.exit(0), 500);
-});
-
-// Full shutdown (exit 42 -> run-forever.sh stops completely)
-app.post('/shutdown', (req, res) => {
-  console.log('[Server] Full shutdown requested (exit 42 -> daemon stops)');
-  res.json({ status: 'shutting_down' });
-  setTimeout(() => process.exit(42), 500);
-});
-
-// ================================
-// TUNNEL URL TRACKER
-// ================================
-let currentTunnelUrl = null;
-
-app.post('/tunnel-url', (req, res) => {
-  const { url } = req.body;
-  if (url) {
-    currentTunnelUrl = url;
-    console.log(`[Tunnel] URL registered: ${url}`);
-  }
-  res.json({ tunnelUrl: currentTunnelUrl });
-});
-
-app.get('/tunnel-url', (req, res) => {
-  res.json({ tunnelUrl: currentTunnelUrl });
-});
-
-// ================================
-// Setup Chrome Extension WebSocket
-// ================================
-chromeBridge.setupChromeWebSocket(server);
-
-// ================================
-// CRASH PROTECTION
-// ================================
-process.on('uncaughtException', (err) => {
-  console.error('[Server] UNCAUGHT EXCEPTION:', err.message);
-  console.error(err.stack);
-  if (!global.CAPY_SERVER_READY || err.code === 'EADDRINUSE' || err.code === 'EACCES') {
-    console.error('[Server] Fatal - exiting for auto-restart...');
-    process.exit(1);
-  }
-});
-
-process.on('unhandledRejection', (reason) => {
-  console.error(`[Server] UNHANDLED REJECTION (recovered): ${reason}`);
-  // Don't exit
-});
-
-// ================================
-// Start
-// ================================
-// Handle EADDRINUSE gracefully for launchd restarts
-server.on('error', (err) => {
-  if (err.code === 'EADDRINUSE') {
-    console.log(`[Server] Port ${PORT} in use, killing old process and retrying in 3s...`);
+  function watchFile(filePath) {
+    if (watchedFiles.has(filePath)) return;
     try {
-      require('child_process').execSync(`kill -9 $(lsof -ti:${PORT}) 2>/dev/null`, { stdio: 'pipe' });
-    } catch (e) {}
-    setTimeout(() => server.listen(PORT, '0.0.0.0'), 3000);
+      if (!fs.existsSync(filePath)) return;
+      const watcher = fs.watch(filePath, { persistent: false }, (eventType) => {
+        if (eventType === 'change') { scanLog(filePath); }
+      });
+      watcher.on('error', () => {});
+      watchedFiles.set(filePath, watcher);
+      // Do initial scan
+      scanLog(filePath);
+    } catch {}
+  }
+
+  // Watch existing log files
+  logFiles.forEach(watchFile);
+
+  // Periodically check for new log files and re-scan (every 15 seconds)
+  setInterval(() => { logFiles.forEach(watchFile); }, 15000);
+
+  console.log('[watcher] Tunnel log watcher started');
+}
+
+// --- HTTP Server ---
+const server = http.createServer(async (req, res) => {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    });
+    return res.end();
+  }
+
+  const urlParts = req.url.split('?');
+  const urlPath = urlParts[0];
+  const key = `${req.method} ${urlPath}`;
+
+  // SSE overlay stream -- pre-auth (EventSource cannot send headers)
+  if (urlPath === '/voice/overlay/stream' && req.method === 'GET') {
+    const qs = new URLSearchParams(urlParts[1] || '');
+    const qToken = qs.get('token');
+    if (qToken) {
+      try {
+        const valid = crypto.timingSafeEqual(Buffer.from(qToken), Buffer.from(TOKEN));
+        if (valid) {
+          const handler = getOverlayStreamHandler();
+          if (handler) return handler(req, res);
+        }
+      } catch {}
+    }
+    // Also allow Bearer auth for SSE
+    if (authenticate(req)) {
+      const handler = getOverlayStreamHandler();
+      if (handler) return handler(req, res);
+    }
+    return send(res, 401, { error: 'Unauthorized' });
+  }
+
+  // Health is public, everything else requires auth
+  if (key !== 'GET /health' && !authenticate(req)) {
+    return send(res, 401, { error: 'Unauthorized. Provide: Authorization: Bearer <token>' });
+  }
+
+  // 1. Try static route match
+  const handler = routes[key];
+  if (handler) {
+    try { await handler(req, res); }
+    catch (e) { send(res, 500, { error: e.message }); }
     return;
   }
-  console.error('[Server] Fatal error:', err);
+
+  // 2. Try param route match (e.g., /macro/:id, /trajectories/:id)
+  const paramMatch = matchParamRoute(req.method, urlPath);
+  if (paramMatch) {
+    req.params = paramMatch.params;
+    try { await paramMatch.handler(req, res); }
+    catch (e) { send(res, 500, { error: e.message }); }
+    return;
+  }
+
+  // 3. 404
+  send(res, 404, { error: `Unknown route: ${key}`, routes: Object.keys(routes).slice(0, 30) });
+});
+
+// --- Port conflict resolution ---
+server.on('error', err => {
+  if (err.code === 'EADDRINUSE') {
+    console.log(`[!] Port ${PORT} in use. Attempting to free it...`);
+    try { require('child_process').execSync(`lsof -ti:${PORT} | xargs kill -9 2>/dev/null`, { stdio: 'pipe' }); } catch {}
+    setTimeout(() => server.listen(PORT, '0.0.0.0'), 2000);
+    return;
+  }
+  console.error('[FATAL]', err);
   process.exit(1);
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log('');
-  console.log('  ===================================');
-  console.log('  |       CAPY BRIDGE SERVER         |');
-  console.log('  ===================================');
-  console.log('');
-  console.log(`  Running on     : http://0.0.0.0:${PORT}`);
-  console.log(`  Token           : ${process.env.CAPY_BRIDGE_TOKEN.substring(0, 15)}...`);
-  console.log(`  Chrome Extension: ${chromeBridge.isConnected() ? 'Connected' : 'Waiting...'}`);
-  console.log('');
-  console.log('  Endpoints:');
-  console.log('    POST /terminal/exec     - Run shell commands');
-  console.log('    POST /files/*           - File operations');
-  console.log('    POST /browser/*         - Playwright browser');
-  console.log('    POST /chrome/*          - Your Chrome (via extension)');
-  console.log('    GET  /system/*          - macOS system info');
-  console.log('    GET  /instagram/*       - Instagram multi-account manager');
-  console.log('    POST /claw/*            - CapyClaw 24/7 Instagram engine');
-  console.log('    POST /computer/*        - SOTA Computer Use Agent (Opus 4.6)');
-  console.log('    POST /voice/*           - Hey Capy voice assistant');
-  console.log('    GET  /learning/*        - Self-improving learning engine');
-  console.log('    POST /macro/*           - Capy Macro recorder & replay');
-  console.log('    GET  /trajectories      - Agent trajectory history (API)');
-  console.log('    GET  /trajectory-dashboard - Visual trajectory viewer');
-  console.log('    POST /reload            - Hot-reload modules (no restart!)');
-  console.log('    POST /restart           - Graceful restart (tunnel stays alive)');
-  console.log('    POST /shutdown          - Full shutdown (stops daemon)');
-  console.log('    GET  /dashboard         - Live monitoring dashboard');
-  console.log('    GET  /voice             - Hey Capy voice UI');
-  console.log('');
-});
+// --- Crash protection ---
+process.on('uncaughtException', err => { console.error('[uncaught]', err.message); });
+process.on('unhandledRejection', reason => { console.error('[unhandled]', reason); });
+process.on('SIGTERM', () => { server.close(); process.exit(0); });
+process.on('SIGINT', () => { server.close(); process.exit(0); });
 
+// --- Start ---
+// --- Async startup: load modules then listen ---
+async function startServer() {
+  // Load all modules before accepting connections
+  await loadModules(routes, parseBody);
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log('');
+    console.log('  ========================================');
+    console.log('  |     CAPY BRIDGE v' + VERSION + ' [INTEGRATED]  |');
+    console.log('  ========================================');
+    console.log('');
+    console.log('  Port     : ' + PORT);
+    console.log('  Token    : ' + TOKEN.substring(0, 15) + '...');
+    console.log('  Home     : ' + HOME);
+    console.log('  Node     : ' + process.version);
+    console.log('  PID      : ' + process.pid);
+    console.log('  Routes   : ' + Object.keys(routes).length + ' static');
+    console.log('');
+    console.log('  Endpoints:');
+    Object.keys(routes).forEach(r => console.log('    ' + r));
+    console.log('');
+    console.log('  Waiting for connections...');
+    console.log('');
+    startTunnelWatcher();
+  });
+}
+startServer().catch(err => {
+  console.error('[FATAL] Module loading failed:', err.message);
+  process.exit(1);
+})

@@ -1802,6 +1802,59 @@
     .proxy-generate-btn:hover { background: var(--surface-card-active); color: var(--label-primary); }
     .proxy-generate-btn:disabled { opacity: 0.4; cursor: default; }
 
+
+    /* ---- Call Agent Panel ---- */
+    .call-panel { display: none; padding: 0 12px 8px; }
+    .call-panel.vis { display: block; animation: card-in 0.15s ease-out; }
+    .call-header {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 6px 0; gap: 6px;
+    }
+    .call-status {
+      font-size: 11px; font-weight: 600; color: var(--tint-purple);
+      text-transform: uppercase; letter-spacing: 0.5px; flex: 1;
+    }
+    .call-status.active { color: var(--tint-green); }
+    .call-status.speaking { color: var(--tint-blue-light); }
+    .call-status.error { color: var(--tint-red); }
+    .call-ctrl-btn {
+      font-size: 10px; font-weight: 600; padding: 4px 12px; border-radius: 6px;
+      border: 1px solid var(--border-card); background: var(--surface-card);
+      color: var(--label-secondary); cursor: pointer; text-transform: uppercase;
+      letter-spacing: 0.3px; transition: all 0.15s ease;
+    }
+    .call-ctrl-btn:hover { background: var(--surface-card-active); }
+    .call-ctrl-btn.active { background: var(--tint-purple); color: #fff; border-color: var(--tint-purple); }
+    .call-instructions { padding: 4px 0; }
+    .call-instruct-input {
+      width: 100%; resize: none; border: 1px solid var(--border-card);
+      border-radius: 8px; background: var(--surface-card); color: var(--label-primary);
+      font-size: 11px; font-family: inherit; padding: 6px 8px; outline: none;
+      transition: border-color 0.2s; box-sizing: border-box;
+    }
+    .call-instruct-input:focus { border-color: var(--tint-purple); }
+    .call-instruct-input::placeholder { color: var(--label-tertiary); }
+    .call-transcript {
+      max-height: 120px; overflow-y: auto; font-size: 10px; color: var(--label-tertiary);
+      line-height: 1.4; padding: 4px 8px; background: var(--surface-card);
+      border-radius: 8px; border: 1px solid var(--border-card); margin: 4px 0;
+      font-family: 'SF Mono', 'Menlo', monospace;
+    }
+    .call-transcript:empty { display: none; }
+    .call-turn { padding: 2px 0; border-bottom: 1px solid var(--border-subtle); }
+    .call-turn:last-child { border-bottom: none; }
+    .call-turn-user { color: var(--label-secondary); }
+    .call-turn-agent { color: var(--tint-purple); }
+    .call-stats {
+      display: flex; gap: 8px; padding: 4px 0; font-size: 9px;
+      color: var(--label-tertiary); text-transform: uppercase; letter-spacing: 0.3px;
+    }
+    .call-stat { display: flex; gap: 3px; align-items: center; }
+    .call-stat-val { color: var(--label-secondary); font-weight: 600; }
+    .fbtn.call-active { color: #BF5AF2; border-color: rgba(191,90,242,0.3); background: rgba(191,90,242,0.08); }
+    .fbtn.call-active .fbtn-dot { display: block; background: var(--tint-purple); animation: meet-pulse 1.5s ease-in-out infinite; }
+
+
     </style>
 </head>
 <body>
@@ -1852,6 +1905,11 @@
         <svg viewBox="0 0 16 16"><path d="M2 2h3v3H2V2zm0 4.5h3v3H2v-3zm0 4.5h3v3H2v-3zM6.5 2H14v3H6.5V2zm0 4.5H14v3H6.5v-3zm0 4.5H14v3H6.5v-3z" fill="currentColor"/></svg>
         <span>Macros</span>
         <span class="lib-badge" id="libBadge"></span>
+      </button>
+      <button class="fbtn" id="btnCall" title="Call Agent (AI takes over calls)">
+        <svg viewBox="0 0 16 16"><path d="M3.654 1.328a.678.678 0 0 0-1.015-.063L1.605 2.3c-.483.484-.661 1.169-.45 1.77a17.6 17.6 0 0 0 4.168 6.608 17.6 17.6 0 0 0 6.608 4.168c.601.211 1.286.033 1.77-.45l1.034-1.034a.678.678 0 0 0-.063-1.015l-2.307-1.794a.68.68 0 0 0-.58-.122l-2.19.547a1.75 1.75 0 0 1-1.657-.459L5.482 8.062a1.75 1.75 0 0 1-.46-1.657l.548-2.19a.68.68 0 0 0-.122-.58L3.654 1.328z" fill="currentColor"/></svg>
+        <span>Call</span>
+        <span class="fbtn-dot" id="callDot"></span>
       </button>
     </div>
 
@@ -1963,6 +2021,25 @@
           </div>
         </div>
         <button class="proxy-generate-btn" id="btnProxyGenerate">Generate Response</button>
+      </div>
+
+      <!-- Call Agent panel: AI takes over calls via STT -> LLM -> TTS -->
+      <div class="call-panel" id="callPanel">
+        <div class="call-header">
+          <span class="call-status" id="callStatus">Ready</span>
+          <button class="call-ctrl-btn" id="btnCallToggle">Start</button>
+        </div>
+        <div class="call-instructions">
+          <textarea class="call-instruct-input" id="callInstructions"
+            placeholder="Context for AI (e.g. You're on a WhatsApp call with my manager, be professional...)"
+            rows="2"></textarea>
+        </div>
+        <div class="call-stats" id="callStats">
+          <span class="call-stat">Turns: <span class="call-stat-val" id="callTurns">0</span></span>
+          <span class="call-stat">LLM: <span class="call-stat-val" id="callLLM">--</span></span>
+          <span class="call-stat">TTS: <span class="call-stat-val" id="callTTS">--</span></span>
+        </div>
+        <div class="call-transcript" id="callTranscript"></div>
       </div>
 
       <!-- Meeting End card: shown when meeting/proxy stops -->
@@ -3985,6 +4062,246 @@
     })();
 
     // ============================================================
+
+    // ============================================================
+    // CALL AGENT
+    // ============================================================
+    const $btnCall = $('btnCall');
+    const $callPanel = $('callPanel');
+    const $callStatus = $('callStatus');
+    const $btnCallToggle = $('btnCallToggle');
+    const $callInstructions = $('callInstructions');
+    const $callTranscript = $('callTranscript');
+    const $callTurns = $('callTurns');
+    const $callLLM = $('callLLM');
+    const $callTTS = $('callTTS');
+
+    let callActive = false;
+    let callSessionId = null;
+    let callSSE = null;
+
+    async function toggleCallAgent() {
+      if (callActive) {
+        $callStatus.textContent = 'Stopping...';
+        $callStatus.className = 'call-status';
+        $btnCallToggle.textContent = '...';
+        try {
+          const res = await fetch(API_BASE + '/call-agent/stop', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+          });
+          if (res.ok) {
+            const data = await res.json();
+            const dur = data.duration ? (data.duration / 1000).toFixed(0) + 's' : '';
+            const turns = data.turns || 0;
+            $callStatus.textContent = 'Ended (' + turns + ' turns, ' + dur + ')';
+          }
+        } catch(e) {
+          $callStatus.textContent = 'Stopped';
+        }
+        callActive = false;
+        callSessionId = null;
+        $btnCall.classList.remove('call-active');
+        $callStatus.className = 'call-status';
+        $btnCallToggle.textContent = 'Start';
+        $btnCallToggle.classList.remove('active');
+        if (callSSE) { callSSE.close(); callSSE = null; }
+        afterPanelToggle();
+      } else {
+        $callStatus.textContent = 'Starting...';
+        $callStatus.className = 'call-status';
+        $btnCallToggle.textContent = '...';
+        try {
+          const body = {};
+          const inst = $callInstructions.value.trim();
+          if (inst) body.systemPrompt = inst;
+          const res = await fetch(API_BASE + '/call-agent/start', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            callActive = true;
+            callSessionId = data.sessionId;
+            $btnCall.classList.add('call-active');
+            $callPanel.classList.add('vis');
+            afterPanelToggle();
+            $callStatus.textContent = data.blackhole ? 'Active (BlackHole)' : 'Active (Speakers)';
+            $callStatus.className = 'call-status active';
+            $btnCallToggle.textContent = 'Stop';
+            $btnCallToggle.classList.add('active');
+            $callTranscript.innerHTML = '';
+            $callTurns.textContent = '0';
+            $callLLM.textContent = '--';
+            $callTTS.textContent = '--';
+            startCallSSE();
+          } else {
+            const err = await res.json().catch(() => ({}));
+            $callStatus.textContent = err.error || 'Error';
+            $callStatus.className = 'call-status error';
+            $btnCallToggle.textContent = 'Start';
+          }
+        } catch(e) {
+          $callStatus.textContent = 'Connection error';
+          $callStatus.className = 'call-status error';
+          $btnCallToggle.textContent = 'Start';
+        }
+      }
+    }
+
+    function startCallSSE() {
+      if (callSSE) callSSE.close();
+      callSSE = new EventSource(API_BASE + '/call-agent/stream');
+      callSSE.onmessage = (e) => {
+        try { handleCallEvent(JSON.parse(e.data)); } catch(err) {}
+      };
+      callSSE.onerror = () => {
+        if (!callActive) return;
+        setTimeout(() => { if (callActive) startCallSSE(); }, 2000);
+      };
+    }
+
+    let _callPartialEl = null;
+
+    function handleCallEvent(msg) {
+      switch(msg.type) {
+        case 'utterance':
+          if (_callPartialEl) { _callPartialEl.remove(); _callPartialEl = null; }
+          appendCallTurn('user', msg.text);
+          $callTurns.textContent = msg.turn || '';
+          break;
+        case 'response':
+          appendCallTurn('agent', msg.text);
+          if (msg.llmMs) $callLLM.textContent = (msg.llmMs / 1000).toFixed(1) + 's';
+          break;
+        case 'tts_start':
+          $callStatus.textContent = 'Speaking...';
+          $callStatus.className = 'call-status speaking';
+          break;
+        case 'tts_done':
+          $callStatus.textContent = 'Listening...';
+          $callStatus.className = 'call-status active';
+          if (msg.ttfb) $callTTS.textContent = (msg.ttfb / 1000).toFixed(1) + 's TTFB';
+          break;
+        case 'transcript':
+          updateCallPartial(msg.partial || msg.chunk || '');
+          $callStatus.textContent = 'Hearing...';
+          $callStatus.className = 'call-status active';
+          break;
+        case 'vad':
+          if (msg.speech && callActive) {
+            $callStatus.textContent = 'Hearing speech...';
+            $callStatus.className = 'call-status active';
+          }
+          break;
+        case 'barge_in':
+          $callStatus.textContent = 'Barge-in!';
+          $callStatus.className = 'call-status error';
+          setTimeout(() => {
+            if (callActive) {
+              $callStatus.textContent = 'Listening...';
+              $callStatus.className = 'call-status active';
+            }
+          }, 1000);
+          break;
+        case 'session_stop':
+          callActive = false;
+          callSessionId = null;
+          $btnCall.classList.remove('call-active');
+          $callStatus.textContent = 'Session ended';
+          $callStatus.className = 'call-status';
+          $btnCallToggle.textContent = 'Start';
+          $btnCallToggle.classList.remove('active');
+          if (callSSE) { callSSE.close(); callSSE = null; }
+          afterPanelToggle();
+          break;
+        case 'error':
+          $callStatus.textContent = 'Error: ' + (msg.message || '');
+          $callStatus.className = 'call-status error';
+          break;
+      }
+    }
+
+    function updateCallPartial(text) {
+      if (!text) return;
+      if (!_callPartialEl) {
+        _callPartialEl = document.createElement('div');
+        _callPartialEl.className = 'call-turn call-turn-user';
+        _callPartialEl.style.opacity = '0.5';
+        $callTranscript.appendChild(_callPartialEl);
+      }
+      _callPartialEl.textContent = '> ' + text;
+      $callTranscript.scrollTop = $callTranscript.scrollHeight;
+    }
+
+    function appendCallTurn(role, text) {
+      if (_callPartialEl) { _callPartialEl.remove(); _callPartialEl = null; }
+      const el = document.createElement('div');
+      el.className = 'call-turn call-turn-' + role;
+      el.textContent = (role === 'user' ? '> ' : '< ') + text;
+      $callTranscript.appendChild(el);
+      $callTranscript.scrollTop = $callTranscript.scrollHeight;
+      afterPanelToggle();
+    }
+
+    $btnCall.onclick = () => {
+      if (callActive) {
+        toggleCallAgent();
+      } else {
+        // Toggle panel visibility
+        const isVis = $callPanel.classList.contains('vis');
+        $callPanel.classList.toggle('vis', !isVis);
+        afterPanelToggle();
+      }
+    };
+
+    $btnCallToggle.onclick = toggleCallAgent;
+
+    // Live-update instructions while session is active
+    let _callInstDebounce = null;
+    if ($callInstructions) {
+      $callInstructions.addEventListener('input', () => {
+        clearTimeout(_callInstDebounce);
+        _callInstDebounce = setTimeout(async () => {
+          if (!callActive) return;
+          try {
+            await fetch(API_BASE + '/call-agent/config', {
+              method: 'POST',
+              headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ systemPrompt: $callInstructions.value.trim() }),
+            });
+          } catch(e) {}
+        }, 800);
+      });
+    }
+
+    // Check if call-agent session is already active on load
+    setTimeout(async () => {
+      try {
+        const res = await fetch(API_BASE + '/call-agent/status', {
+          headers: { 'Authorization': 'Bearer ' + TOKEN },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.status === 'active') {
+            callActive = true;
+            callSessionId = data.sessionId;
+            $btnCall.classList.add('call-active');
+            $callPanel.classList.add('vis');
+            $callStatus.textContent = data.blackhole ? 'Active (BlackHole)' : 'Active';
+            $callStatus.className = 'call-status active';
+            $btnCallToggle.textContent = 'Stop';
+            $btnCallToggle.classList.add('active');
+            $callTurns.textContent = data.turnCount || '0';
+            startCallSSE();
+            afterPanelToggle();
+          }
+        }
+      } catch(e) {}
+    }, 1500);
+
+
     // WINDOW CONTROLS
     // ============================================================
     $('btnMin').onclick = () => {

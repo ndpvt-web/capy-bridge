@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Capy Call Agent Monitor</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0a0a0a; color: #e0e0e0; padding: 20px; }
+  h1 { font-size: 1.5em; margin-bottom: 16px; color: #ff9f43; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; max-width: 1200px; margin: 0 auto; }
+  .card { background: #1a1a2e; border-radius: 12px; padding: 16px; border: 1px solid #2a2a4a; }
+  .card h2 { font-size: 1em; color: #888; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 1px; }
+  .full { grid-column: 1 / -1; }
+  .status-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+  .status-dot.active { background: #00d68f; animation: pulse 1.5s infinite; }
+  .status-dot.idle { background: #555; }
+  .status-dot.speaking { background: #ff6b6b; animation: pulse 0.5s infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+  #transcript { max-height: 400px; overflow-y: auto; font-size: 0.95em; line-height: 1.6; }
+  .turn { padding: 8px 12px; border-radius: 8px; margin-bottom: 8px; }
+  .turn.user { background: #16213e; border-left: 3px solid #4a9eff; }
+  .turn.assistant { background: #1e2a1e; border-left: 3px solid #00d68f; }
+  .turn .label { font-size: 0.75em; color: #888; margin-bottom: 4px; }
+  .turn .text { color: #e0e0e0; }
+  .partial { color: #ff9f43; font-style: italic; padding: 8px 12px; }
+  .stat { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #2a2a4a; }
+  .stat:last-child { border-bottom: none; }
+  .stat .value { color: #ff9f43; font-weight: 600; font-variant-numeric: tabular-nums; }
+  #events { max-height: 200px; overflow-y: auto; font-family: monospace; font-size: 0.8em; line-height: 1.5; }
+  .event { padding: 2px 0; color: #666; }
+  .event.error { color: #ff6b6b; }
+  .event.barge { color: #ff9f43; }
+  .controls { display: flex; gap: 8px; margin-bottom: 16px; }
+  button { padding: 8px 16px; border: none; border-radius: 8px; font-size: 0.9em; cursor: pointer; transition: all 0.15s; }
+  button:hover { transform: translateY(-1px); }
+  .btn-start { background: #00d68f; color: #000; }
+  .btn-stop { background: #ff6b6b; color: #fff; }
+  .btn-inject { background: #4a9eff; color: #fff; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+  input[type="text"] { background: #16213e; border: 1px solid #2a2a4a; color: #e0e0e0; padding: 8px 12px; border-radius: 8px; flex: 1; font-size: 0.9em; }
+  input[type="text"]::placeholder { color: #555; }
+  .connection { font-size: 0.85em; color: #666; margin-bottom: 16px; }
+  .connection.connected { color: #00d68f; }
+</style>
+</head>
+<body>
+
+<h1>Capy Call Agent Monitor</h1>
+<div class="connection" id="connStatus">Connecting...</div>
+
+<div class="controls">
+  <button class="btn-start" id="btnStart" onclick="startSession()">Start Session</button>
+  <button class="btn-stop" id="btnStop" onclick="stopSession()" disabled>Stop Session</button>
+  <input type="text" id="injectText" placeholder="Type to inject into conversation...">
+  <button class="btn-inject" id="btnInject" onclick="injectMessage()" disabled>Inject</button>
+</div>
+
+<div class="grid">
+  <div class="card full">
+    <h2><span class="status-dot idle" id="statusDot"></span> Conversation</h2>
+    <div id="transcript"></div>
+    <div class="partial" id="partial" style="display:none"></div>
+  </div>
+
+  <div class="card">
+    <h2>Session Stats</h2>
+    <div class="stat"><span>Status</span><span class="value" id="sStatus">No Session</span></div>
+    <div class="stat"><span>Duration</span><span class="value" id="sDuration">--</span></div>
+    <div class="stat"><span>Turns</span><span class="value" id="sTurns">0</span></div>
+    <div class="stat"><span>Chunks Processed</span><span class="value" id="sChunks">0</span></div>
+    <div class="stat"><span>Avg STT Latency</span><span class="value" id="sSTT">--</span></div>
+    <div class="stat"><span>Avg LLM Latency</span><span class="value" id="sLLM">--</span></div>
+    <div class="stat"><span>Avg TTS Latency</span><span class="value" id="sTTS">--</span></div>
+    <div class="stat"><span>Barge-ins</span><span class="value" id="sBargeIns">0</span></div>
+    <div class="stat"><span>BlackHole</span><span class="value" id="sBH">--</span></div>
+  </div>
+
+  <div class="card">
+    <h2>Event Log</h2>
+    <div id="events"></div>
+  </div>
+</div>
+
+<script>
+const TOKEN = new URLSearchParams(location.search).get('token') || '';
+const BASE = location.origin;
+let es = null;
+let sessionActive = false;
+let statusPollTimer = null;
+
+function headers() {
+  return { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN };
+}
+
+function connectSSE() {
+  if (es) es.close();
+  es = new EventSource(BASE + '/call-agent/stream?token=' + TOKEN);
+  es.onopen = () => {
+    document.getElementById('connStatus').textContent = 'Connected (SSE)';
+    document.getElementById('connStatus').className = 'connection connected';
+  };
+  es.onerror = () => {
+    document.getElementById('connStatus').textContent = 'Disconnected - reconnecting...';
+    document.getElementById('connStatus').className = 'connection';
+  };
+
+  es.addEventListener('connected', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.status === 'active') {
+      sessionActive = true;
+      updateButtons();
+      startStatusPoll();
+    }
+  });
+
+  es.addEventListener('session_start', (e) => {
+    const d = JSON.parse(e.data);
+    sessionActive = true;
+    updateButtons();
+    logEvent('Session started: ' + d.sessionId?.slice(0, 8));
+    document.getElementById('sBH').textContent = d.blackhole ? 'Active' : 'Speakers';
+    startStatusPoll();
+  });
+
+  es.addEventListener('session_stop', (e) => {
+    const d = JSON.parse(e.data);
+    sessionActive = false;
+    updateButtons();
+    logEvent('Session stopped (' + (d.duration / 1000).toFixed(0) + 's)');
+    stopStatusPoll();
+    document.getElementById('sStatus').textContent = 'Stopped';
+    document.getElementById('statusDot').className = 'status-dot idle';
+  });
+
+  es.addEventListener('transcript', (e) => {
+    const d = JSON.parse(e.data);
+    const partial = document.getElementById('partial');
+    partial.textContent = '... ' + d.partial;
+    partial.style.display = 'block';
+  });
+
+  es.addEventListener('utterance', (e) => {
+    const d = JSON.parse(e.data);
+    document.getElementById('partial').style.display = 'none';
+    addTurn('user', d.text, d.turn);
+    document.getElementById('statusDot').className = 'status-dot active';
+    document.getElementById('sStatus').textContent = 'Processing...';
+  });
+
+  es.addEventListener('response', (e) => {
+    const d = JSON.parse(e.data);
+    addTurn('assistant', d.text, d.turn);
+    logEvent('LLM: ' + d.llmMs + 'ms');
+  });
+
+  es.addEventListener('tts_start', (e) => {
+    document.getElementById('statusDot').className = 'status-dot speaking';
+    document.getElementById('sStatus').textContent = 'Speaking...';
+  });
+
+  es.addEventListener('tts_done', (e) => {
+    const d = JSON.parse(e.data);
+    document.getElementById('statusDot').className = 'status-dot active';
+    document.getElementById('sStatus').textContent = 'Listening';
+    logEvent('TTS: ' + d.genMs + 'ms / ' + d.audioDur + 's audio');
+  });
+
+  es.addEventListener('barge_in', (e) => {
+    logEvent('BARGE-IN detected', 'barge');
+    document.getElementById('statusDot').className = 'status-dot active';
+    document.getElementById('sStatus').textContent = 'Listening (barge-in)';
+  });
+
+  es.addEventListener('error', (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      logEvent('ERROR: ' + d.message, 'error');
+    } catch {}
+  });
+
+  es.addEventListener('config_update', (e) => {
+    logEvent('Config updated');
+  });
+
+  es.addEventListener('inject', (e) => {
+    const d = JSON.parse(e.data);
+    logEvent('Injected: ' + d.text.slice(0, 40));
+  });
+}
+
+function addTurn(role, text, turn) {
+  const el = document.createElement('div');
+  el.className = 'turn ' + role;
+  el.innerHTML = '<div class="label">' + (role === 'user' ? 'Caller' : 'You') + ' (turn ' + turn + ')</div><div class="text">' + escapeHtml(text) + '</div>';
+  document.getElementById('transcript').appendChild(el);
+  document.getElementById('transcript').scrollTop = 999999;
+  document.getElementById('sTurns').textContent = Math.ceil(turn);
+}
+
+function logEvent(msg, cls) {
+  const el = document.createElement('div');
+  el.className = 'event' + (cls ? ' ' + cls : '');
+  el.textContent = new Date().toLocaleTimeString() + ' ' + msg;
+  const events = document.getElementById('events');
+  events.appendChild(el);
+  events.scrollTop = 999999;
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function updateButtons() {
+  document.getElementById('btnStart').disabled = sessionActive;
+  document.getElementById('btnStop').disabled = !sessionActive;
+  document.getElementById('btnInject').disabled = !sessionActive;
+}
+
+async function startSession() {
+  try {
+    const res = await fetch(BASE + '/call-agent/start', { method: 'POST', headers: headers(), body: '{}' });
+    const d = await res.json();
+    if (d.error) { alert(d.error); return; }
+    logEvent('Starting session ' + d.sessionId?.slice(0, 8));
+  } catch (e) { alert('Failed: ' + e.message); }
+}
+
+async function stopSession() {
+  try {
+    const res = await fetch(BASE + '/call-agent/stop', { method: 'POST', headers: headers(), body: '{}' });
+    const d = await res.json();
+    logEvent('Stopped. ' + d.turns + ' turns, ' + Object.entries(d.stats).map(([k,v]) => k + '=' + v).join(', '));
+  } catch (e) { alert('Failed: ' + e.message); }
+}
+
+async function injectMessage() {
+  const input = document.getElementById('injectText');
+  const text = input.value.trim();
+  if (!text) return;
+  try {
+    await fetch(BASE + '/call-agent/inject', {
+      method: 'POST', headers: headers(),
+      body: JSON.stringify({ text, role: 'user' })
+    });
+    input.value = '';
+  } catch (e) { alert('Failed: ' + e.message); }
+}
+
+document.getElementById('injectText').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') injectMessage();
+});
+
+function startStatusPoll() {
+  stopStatusPoll();
+  statusPollTimer = setInterval(async () => {
+    try {
+      const res = await fetch(BASE + '/call-agent/status', { headers: headers() });
+      const d = await res.json();
+      if (d.status === 'no_session') { stopStatusPoll(); return; }
+      document.getElementById('sDuration').textContent = (d.duration / 1000).toFixed(0) + 's';
+      document.getElementById('sChunks').textContent = d.stats.chunksProcessed;
+      document.getElementById('sBargeIns').textContent = d.stats.bargeIns;
+      if (d.stats.utterancesDetected > 0) {
+        document.getElementById('sSTT').textContent = Math.round(d.stats.totalSTTMs / d.stats.chunksProcessed) + 'ms';
+      }
+      if (d.stats.responsesGenerated > 0) {
+        document.getElementById('sLLM').textContent = Math.round(d.stats.totalLLMMs / d.stats.responsesGenerated) + 'ms';
+        document.getElementById('sTTS').textContent = Math.round(d.stats.totalTTSMs / d.stats.responsesGenerated) + 'ms';
+      }
+      if (!d.isSpeaking && !d.isProcessing && d.status === 'active') {
+        document.getElementById('sStatus').textContent = 'Listening';
+        document.getElementById('statusDot').className = 'status-dot active';
+      }
+    } catch {}
+  }, 2000);
+}
+
+function stopStatusPoll() {
+  if (statusPollTimer) { clearInterval(statusPollTimer); statusPollTimer = null; }
+}
+
+// Init
+connectSSE();
+</script>
+</body>
+</html>
